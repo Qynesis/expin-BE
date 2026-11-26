@@ -1,0 +1,148 @@
+import { z } from 'zod';
+import { attachments, boolQuery, dateRange, pageFields, payMethod } from '../../../common/ledger.js';
+import { isoDate, name, nonNegativeMoney, positiveMoney, positiveQty, uuid } from '../../../common/validation.js';
+
+const blankToUndef = (v: unknown) => (v === '' || v === null ? undefined : v);
+const optUuid = z.preprocess(blankToUndef, uuid.optional());
+
+// ------------------------------------------------------------------ dealers
+export const DealerSchema = z.object({
+  name,
+  owner: z.string().trim().max(200).default(''),
+  phone: z.string().trim().max(40).default(''),
+  area: z.string().trim().max(100).default(''),
+  address: z.string().trim().max(500).default(''),
+  opening: nonNegativeMoney.default(0),
+  terms: z.enum(['credit', 'cod']).default('credit'),
+  creditLimit: nonNegativeMoney.default(0),
+  days: z.number().int().min(0).max(365).default(0),
+  salesId: z.preprocess(blankToUndef, uuid.nullable().optional()),
+  courier: z.boolean().default(false),
+  custom: z.record(z.string(), z.union([z.string().max(500), z.number(), z.boolean(), z.null()])).default({}),
+});
+export type DealerDto = z.infer<typeof DealerSchema>;
+
+export const DealerListQuery = z.object({
+  ...pageFields,
+  area: z.string().trim().max(100).optional(),
+  salesId: uuid.optional(),
+  withDue: boolQuery.optional(),
+  /** only dealers who owe money */
+  owing: boolQuery.optional(),
+});
+export type DealerListQueryDto = z.infer<typeof DealerListQuery>;
+
+// ------------------------------------------------------------------ bills
+const Line = z.object({ productId: uuid, qty: positiveQty, price: nonNegativeMoney });
+const Tax = z.object({
+  rateId: optUuid,
+  name: z.string().trim().min(1).max(60),
+  kind: z.enum(['vat', 'gst', 'sales', 'sd', 'withholding', 'income', 'other']).default('vat'),
+  rate: z.number().min(0).max(100),
+  inclusive: z.boolean().default(false),
+});
+
+export const InvoiceSchema = z.object({
+  dealerId: uuid,
+  date: isoDate,
+  soldById: optUuid,
+  terms: z.enum(['credit', 'cod']).optional(),
+  discount: nonNegativeMoney.default(0),
+  /** Cash taken with the bill. */
+  received: nonNegativeMoney.default(0),
+  method: z.string().trim().max(40).default('Cash'),
+  lines: z.array(Line).min(1, 'Add at least one item').max(300),
+  taxes: z.array(Tax).max(10).default([]),
+  /** false: save a draft (no number). true: make the final bill. */
+  final: z.boolean().default(false),
+  /** With final: the goods were handed over with the bill (a pickup delivery for every line). */
+  deliverNow: z.boolean().default(false),
+  quoteId: optUuid,
+});
+export type InvoiceDto = z.infer<typeof InvoiceSchema>;
+
+export const InvoiceListQuery = z.object({
+  ...pageFields,
+  ...dateRange,
+  status: z.enum(['draft', 'final']).optional(),
+  dealerId: uuid.optional(),
+  soldById: uuid.optional(),
+  /** still has goods to deliver */
+  pending: boolQuery.optional(),
+  sample: boolQuery.optional(),
+});
+export type InvoiceListQueryDto = z.infer<typeof InvoiceListQuery>;
+
+// ------------------------------------------------------------------ quotes
+export const QuoteSchema = z.object({
+  date: isoDate,
+  dealerId: uuid,
+  soldById: optUuid,
+  terms: z.enum(['credit', 'cod']).default('credit'),
+  discount: nonNegativeMoney.default(0),
+  validUntil: z.preprocess(blankToUndef, isoDate.optional()),
+  note: z.string().trim().max(2000).default(''),
+  lines: z.array(Line).min(1, 'Add at least one item').max(300),
+});
+export type QuoteDto = z.infer<typeof QuoteSchema>;
+
+export const QuoteStatusSchema = z.object({
+  status: z.enum(['sent', 'approved', 'rejected']),
+  date: isoDate,
+  answer: z.string().trim().max(500).optional(),
+});
+export type QuoteStatusDto = z.infer<typeof QuoteStatusSchema>;
+
+export const QuoteListQuery = z.object({ ...pageFields, ...dateRange, status: z.enum(['draft', 'sent', 'approved', 'rejected', 'invoiced']).optional(), dealerId: uuid.optional() });
+export type QuoteListQueryDto = z.infer<typeof QuoteListQuery>;
+
+// ------------------------------------------------------------------ collections
+export const CollectionSchema = z.object({
+  dealerId: uuid,
+  invoiceId: optUuid,
+  date: isoDate,
+  amount: positiveMoney,
+  method: payMethod,
+  collectedById: optUuid,
+  attachments,
+});
+export type CollectionDto = z.infer<typeof CollectionSchema>;
+
+export const CollectionListQuery = z.object({ ...pageFields, ...dateRange, dealerId: uuid.optional(), collectedById: uuid.optional() });
+export type CollectionListQueryDto = z.infer<typeof CollectionListQuery>;
+
+// ------------------------------------------------------------------ delivery and returns
+const QtyLine = z.object({ productId: uuid, qty: z.number().finite().min(0) });
+
+export const DeliverySchema = z.object({
+  invoiceId: uuid,
+  date: isoDate,
+  lines: z.array(QtyLine).min(1).max(300),
+  via: z.enum(['own', 'courier', 'pickup', 'hired']).default('own'),
+  tripId: optUuid,
+  parcelId: optUuid,
+  receivedBy: z.string().trim().max(200).default(''),
+  note: z.string().trim().max(2000).default(''),
+});
+export type DeliveryDto = z.infer<typeof DeliverySchema>;
+
+export const CloseRemainderSchema = z.object({ date: isoDate, credit: nonNegativeMoney.default(0), note: z.string().trim().max(2000).default('') });
+export type CloseRemainderDto = z.infer<typeof CloseRemainderSchema>;
+
+export const DeliveryListQuery = z.object({ ...pageFields, ...dateRange, invoiceId: uuid.optional(), dealerId: uuid.optional(), tripId: uuid.optional(), cancelled: boolQuery.optional() });
+export type DeliveryListQueryDto = z.infer<typeof DeliveryListQuery>;
+
+export const ReturnSchema = z.object({
+  invoiceId: uuid,
+  dealerId: uuid,
+  date: isoDate,
+  lines: z.array(z.object({ productId: uuid, qty: z.number().finite().min(0), price: nonNegativeMoney })).min(1).max(300),
+  condition: z.enum(['restock', 'damaged']),
+  credit: nonNegativeMoney.default(0),
+  reason: z.string().trim().min(1, 'Give a reason').max(200),
+  note: z.string().trim().max(2000).default(''),
+});
+export type ReturnDto = z.infer<typeof ReturnSchema>;
+
+export const ReturnListQuery = z.object({ ...pageFields, ...dateRange, dealerId: uuid.optional(), invoiceId: uuid.optional() });
+export type ReturnListQueryDto = z.infer<typeof ReturnListQuery>;

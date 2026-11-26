@@ -1,0 +1,294 @@
+/**
+ * Goods leaving and coming back (docs 04 §4.3, §4.4).
+ *
+ *   still to go (per product on a bill) = billed − Σ delivered − Σ closed
+ *   delivery    stock goes out (not for sample bills); DL-n
+ *   close rest  the dealer no longer wants what is left: CL-n, no stock move, optional credit
+ *   undo        goods go back to stock; refused when returns on the bill depend on them
+ *   return      at most what went out minus what already came back; restock → stock in; RT-n
+ */
+import { Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { requireLevel } from '../../../common/access.js';
+import { DomainError } from '../../../common/errors/domain.error.js';
+import { dayRange, docNo, pastDay } from '../../../common/ledger.js';
+import { d, round2, round3, type Dec } from '../../../common/money.js';
+import { skipTake, toPage } from '../../../common/pagination.js';
+import { AuditService } from '../../../infra/audit/audit.service.js';
+import { bumpBooksVersion, lockProducts, nextNo } from '../../../infra/prisma/counters.js';
+import { PrismaService, type Tx } from '../../../infra/prisma/prisma.service.js';
+import { moveStock } from '../../../infra/prisma/stock.js';
+import type { AuthUser } from '../../auth/types/auth-context.js';
+import type { CloseRemainderDto, DeliveryDto, DeliveryListQueryDto, ReturnDto, ReturnListQueryDto } from '../dto/sales.dto.js';
+
+export interface DeliverInput {
+  invoiceId: string;
+  date: Date;
+  lines: { productId: string; qty: number | Dec }[];
+  via: 'own' | 'courier' | 'pickup' | 'hired';
+  tripId?: string | null;
+  parcelId?: string | null;
+  receivedBy: string;
+  note: string;
+  cancelled?: boolean;
+  credit?: number;
+}
+
+const fmtQ = (q: Dec) => q.toDecimalPlaces(3).toNumber();
+
+@Injectable()
+export class DeliveryService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly audit: AuditService,
+  ) {}
+
+  /** Per product on a bill: billed − delivered − closed. */
+  async stillToGo(db: Tx | PrismaService, invoiceId: string): Promise<Map<string, Dec>> {
+    const rows = await db.$queryRaw<{ productId: string; toGo: Prisma.Decimal }[]>`
+      SELECT l."productId", SUM(l.qty) - COALESCE((
+        SELECT SUM(dl.qty) FROM "Delivery" dv JOIN "DeliveryLine" dl ON dl."deliveryId" = dv.id
+        WHERE dv."invoiceId" = ${invoiceId}::uuid AND dl."productId" = l."productId"), 0) AS "toGo"
+      FROM "InvoiceLine" l WHERE l."invoiceId" = ${invoiceId}::uuid
+      GROUP BY l."productId"`;
+    return new Map(rows.map((r) => [r.productId, d(r.toGo)]));
+  }
+
+  /** Per product: what actually went out (real deliveries, or the billed qty on old bills) and what came back. */
+  private async outAndBack(tx: Tx, invoiceId: string, stockOnDelivery: boolean) {
+    const out = stockOnDelivery
+      ? await tx.$queryRaw<{ productId: string; qty: Prisma.Decimal }[]>`
+          SELECT dl."productId", SUM(dl.qty) AS qty FROM "Delivery" dv JOIN "DeliveryLine" dl ON dl."deliveryId" = dv.id
+          WHERE dv."invoiceId" = ${invoiceId}::uuid AND NOT dv.cancelled GROUP BY dl."productId"`
+      : await tx.$queryRaw<{ productId: string; qty: Prisma.Decimal }[]>`
+          SELECT "productId", SUM(qty) AS qty FROM "InvoiceLine" WHERE "invoiceId" = ${invoiceId}::uuid GROUP BY "productId"`;
+    const back = await tx.$queryRaw<{ productId: string; qty: Prisma.Decimal }[]>`
+      SELECT rl."productId", SUM(rl.qty) AS qty FROM "SalesReturn" r JOIN "ReturnLine" rl ON rl."returnId" = r.id
+      WHERE r."invoiceId" = ${invoiceId}::uuid GROUP BY rl."productId"`;
+    return { out: new Map(out.map((r) => [r.productId, d(r.qty)])), back: new Map(back.map((r) => [r.productId, d(r.qty)])) };
+  }
+
+  /** The delivery rules, inside the caller's transaction (also used by "deliver now" on a new bill). */
+  async deliverInTx(tx: Tx, who: AuthUser, p: DeliverInput) {
+    await tx.$queryRaw`SELECT id FROM "Invoice" WHERE id = ${p.invoiceId}::uuid FOR UPDATE`;
+    const inv = await tx.invoice.findUnique({ where: { id: p.invoiceId }, select: { id: true, no: true, status: true, stockOnDelivery: true, sample: true, dealerId: true } });
+    if (!inv) throw DomainError.notFound('That bill');
+    if (inv.status !== 'final' || !inv.stockOnDelivery) throw DomainError.badRequest('This bill does not wait for delivery.');
+    const lines = p.lines.map((l) => ({ productId: l.productId, qty: round3(l.qty) })).filter((l) => l.qty.greaterThan(0));
+    if (!lines.length) throw DomainError.badRequest(p.cancelled ? 'Nothing left to close.' : 'Nothing delivered.');
+    if (new Set(lines.map((l) => l.productId)).size !== lines.length) throw DomainError.badRequest('An item is in the list twice.');
+
+    await lockProducts(tx, lines.map((l) => l.productId));
+    const left = await this.stillToGo(tx, inv.id);
+    const products = new Map((await tx.product.findMany({ where: { id: { in: lines.map((l) => l.productId) } }, select: { id: true, name: true, unit: true, stock: true, cost: true } })).map((x) => [x.id, x]));
+    for (const l of lines) {
+      const prod = products.get(l.productId);
+      if (!prod) throw DomainError.badRequest('One of the items does not exist.');
+      const togo = left.get(l.productId);
+      if (!togo) throw DomainError.badRequest(`${prod.name} is not on bill ${inv.no}.`);
+      if (l.qty.greaterThan(togo)) throw DomainError.badRequest(`Only ${fmtQ(togo)} ${prod.unit} of ${prod.name} is left on ${inv.no}.`);
+      if (!p.cancelled && !inv.sample && l.qty.greaterThan(prod.stock)) throw DomainError.badRequest(`Only ${fmtQ(prod.stock)} ${prod.unit} of ${prod.name} in the warehouse.`);
+    }
+    const no = docNo(p.cancelled ? 'CL' : 'DL', await nextNo(tx, p.cancelled ? 'cl' : 'dl'));
+    const dl = await tx.delivery.create({
+      data: {
+        no, date: p.date, invoiceId: inv.id, dealerId: inv.dealerId, via: p.via, tripId: p.tripId ?? null, parcelId: p.parcelId ?? null,
+        receivedBy: p.receivedBy, note: p.note, cancelled: !!p.cancelled, credit: p.cancelled && p.credit && p.credit > 0 ? round2(p.credit) : null,
+        sample: inv.sample, createdBy: who.userId, lines: { create: lines.map((l) => ({ productId: l.productId, qty: l.qty })) },
+      },
+      include: { lines: true },
+    });
+    // sample bills only show how delivery works; they never touch real stock
+    if (!p.cancelled && !inv.sample) {
+      for (const l of lines) {
+        await moveStock(tx, { productId: l.productId, qty: l.qty.negated(), kind: 'delivery', date: p.date, refType: 'Delivery', refId: dl.id, refNo: `${no} · ${inv.no}`, unitCost: products.get(l.productId)!.cost, by: who.userId });
+      }
+    }
+    return dl;
+  }
+
+  record(who: AuthUser, dto: DeliveryDto) {
+    requireLevel(who, 'deliveries', 'edit');
+    const date = pastDay(dto.date);
+    return this.prisma.tx(async (tx) => {
+      const dl = await this.deliverInTx(tx, who, { ...dto, date });
+      await bumpBooksVersion(tx);
+      await this.audit.inTx(tx, who, { action: 'delivery.recorded', target: `delivery:${dl.id}`, detail: { no: dl.no, invoiceId: dto.invoiceId } });
+      return dl;
+    });
+  }
+
+  closeRemainder(who: AuthUser, invoiceId: string, dto: CloseRemainderDto) {
+    requireLevel(who, 'deliveries', 'edit');
+    const date = pastDay(dto.date);
+    return this.prisma.tx(async (tx) => {
+      const left = [...(await this.stillToGo(tx, invoiceId)).entries()].filter(([, q]) => q.greaterThan(0));
+      if (!left.length) throw DomainError.badRequest('Nothing left to close.');
+      const dl = await this.deliverInTx(tx, who, { invoiceId, date, lines: left.map(([productId, qty]) => ({ productId, qty })), via: 'own', receivedBy: '', note: dto.note, cancelled: true, credit: dto.credit });
+      await bumpBooksVersion(tx);
+      await this.audit.inTx(tx, who, { action: 'delivery.closed', target: `delivery:${dl.id}`, detail: { no: dl.no, credit: dto.credit } });
+      return dl;
+    });
+  }
+
+  /** Take back a delivery recorded by mistake: its goods return to stock and the bill waits again. */
+  undo(who: AuthUser, id: string) {
+    requireLevel(who, 'deliveries', 'edit');
+    return this.prisma.tx(async (tx) => {
+      const x = await tx.delivery.findUnique({ where: { id }, include: { lines: true, invoice: { select: { id: true, sample: true, stockOnDelivery: true } } } });
+      if (!x) throw DomainError.notFound('That delivery');
+      await tx.$queryRaw`SELECT id FROM "Invoice" WHERE id = ${x.invoiceId}::uuid FOR UPDATE`;
+      if (!x.cancelled) {
+        const { out, back } = await this.outAndBack(tx, x.invoiceId, true);
+        for (const l of x.lines) {
+          if ((out.get(l.productId) ?? d(0)).minus(l.qty).lessThan(back.get(l.productId) ?? d(0))) {
+            throw DomainError.badRequest('Goods from this delivery were returned; undo the return first.');
+          }
+        }
+        await lockProducts(tx, x.lines.map((l) => l.productId));
+        if (!x.invoice.sample) {
+          for (const l of x.lines) {
+            await moveStock(tx, { productId: l.productId, qty: l.qty, kind: 'delivery_undo', date: x.date, refType: 'Delivery', refId: x.id, refNo: `undo ${x.no}`, by: who.userId });
+          }
+        }
+      }
+      await tx.delivery.delete({ where: { id } });
+      await bumpBooksVersion(tx);
+      await this.audit.inTx(tx, who, { action: 'delivery.undone', target: `delivery:${id}`, detail: { no: x.no } });
+      return { ok: true as const };
+    });
+  }
+
+  async list(who: AuthUser, q: DeliveryListQueryDto) {
+    requireLevel(who, ['deliveries', 'sell', 'dealers'], 'view');
+    const where: Prisma.DeliveryWhereInput = {
+      ...(q.invoiceId ? { invoiceId: q.invoiceId } : {}),
+      ...(q.dealerId ? { dealerId: q.dealerId } : {}),
+      ...(q.tripId ? { tripId: q.tripId } : {}),
+      ...(q.cancelled !== undefined ? { cancelled: q.cancelled } : {}),
+      ...(dayRange(q.from, q.to) ? { date: dayRange(q.from, q.to) } : {}),
+      ...(q.q ? { OR: [{ no: { contains: q.q, mode: 'insensitive' } }, { invoice: { no: { contains: q.q, mode: 'insensitive' } } }, { dealer: { name: { contains: q.q, mode: 'insensitive' } } }] } : {}),
+    };
+    const [rows, total] = await Promise.all([
+      this.prisma.delivery.findMany({
+        where, orderBy: [{ date: 'desc' }, { createdAt: 'desc' }], ...skipTake(q),
+        include: { lines: { include: { product: { select: { name: true, unit: true } } } }, dealer: { select: { name: true } }, invoice: { select: { no: true } } },
+      }),
+      this.prisma.delivery.count({ where }),
+    ]);
+    return toPage(rows, total, q);
+  }
+
+  /** The delivery queue: final bills that still have goods to go, oldest first, with what is left per item. */
+  async pending(who: AuthUser, q: { page: number; size: number; q?: string; dealerId?: string }) {
+    requireLevel(who, ['deliveries', 'sell'], 'view');
+    const search = q.q ? `%${q.q}%` : null;
+    const ids = await this.prisma.$queryRaw<{ id: string; total: bigint }[]>`
+      SELECT i.id, COUNT(*) OVER() AS total FROM "Invoice" i
+      JOIN "Dealer" dlr ON dlr.id = i."dealerId"
+      WHERE i.status = 'final' AND i."stockOnDelivery"
+        ${q.dealerId ? Prisma.sql`AND i."dealerId" = ${q.dealerId}::uuid` : Prisma.empty}
+        ${search ? Prisma.sql`AND (i.no ILIKE ${search} OR dlr.name ILIKE ${search})` : Prisma.empty}
+        AND EXISTS (SELECT 1 FROM v_invoice_to_go t WHERE t."invoiceId" = i.id AND t."toGo" > 0)
+      ORDER BY i.date, i."finalizedAt" NULLS FIRST
+      LIMIT ${q.size} OFFSET ${(q.page - 1) * q.size}`;
+    const total = Number(ids[0]?.total ?? 0);
+    if (!ids.length) return toPage([], total, q);
+    const invs = await this.prisma.invoice.findMany({
+      where: { id: { in: ids.map((x) => x.id) } },
+      include: { dealer: { select: { name: true, phone: true, area: true, address: true } }, lines: { include: { product: { select: { name: true, unit: true, stock: true } } } } },
+    });
+    const togo = await this.prisma.$queryRaw<{ invoiceId: string; productId: string; toGo: Prisma.Decimal }[]>`
+      SELECT "invoiceId", "productId", "toGo" FROM v_invoice_to_go WHERE "invoiceId" = ANY(${ids.map((x) => x.id)}::uuid[])`;
+    const byInv = new Map<string, Map<string, Dec>>();
+    for (const t of togo) {
+      const m = byInv.get(t.invoiceId) ?? new Map();
+      m.set(t.productId, d(t.toGo));
+      byInv.set(t.invoiceId, m);
+    }
+    const order = new Map(ids.map((x, i) => [x.id, i]));
+    const items = invs
+      .sort((a, b) => order.get(a.id)! - order.get(b.id)!)
+      .map((inv) => {
+        const left = byInv.get(inv.id) ?? new Map();
+        const seen = new Set<string>();
+        const lines = inv.lines
+          .filter((l) => !seen.has(l.productId) && seen.add(l.productId))
+          .map((l) => ({ productId: l.productId, name: l.name ?? l.product.name, unit: l.unit ?? l.product.unit, stock: l.product.stock, toGo: left.get(l.productId) ?? d(0) }))
+          .filter((l) => l.toGo.greaterThan(0));
+        const delivered = inv.lines.some((l) => !(left.get(l.productId) ?? d(0)).equals(l.qty));
+        return { id: inv.id, no: inv.no, date: inv.date, dealerId: inv.dealerId, dealer: inv.dealer, sample: inv.sample, status: delivered ? 'partial' : 'pending', lines };
+      });
+    return toPage(items, total, q);
+  }
+
+  /** Per product: still to go on real bills, current stock and the number of bills – to load the truck. */
+  async loadingList(who: AuthUser) {
+    requireLevel(who, ['deliveries', 'sell', 'warehouse'], 'view');
+    const rows = await this.prisma.$queryRaw<{ productId: string; name: string; unit: string; stock: Prisma.Decimal; toGo: Prisma.Decimal; bills: bigint }[]>`
+      SELECT p.id AS "productId", p.name, p.unit, p.stock, SUM(t."toGo") AS "toGo", COUNT(DISTINCT t."invoiceId") AS bills
+      FROM v_invoice_to_go t JOIN "Invoice" i ON i.id = t."invoiceId" JOIN "Product" p ON p.id = t."productId"
+      WHERE t."toGo" > 0 AND NOT i.sample
+      GROUP BY p.id, p.name, p.unit, p.stock ORDER BY p.name`;
+    return rows.map((r) => ({ ...r, bills: Number(r.bills), short: d(r.toGo).greaterThan(r.stock) ? d(r.toGo).minus(r.stock) : d(0) }));
+  }
+
+  // ================================================================ returns
+  recordReturn(who: AuthUser, dto: ReturnDto) {
+    requireLevel(who, 'deliveries', 'edit');
+    const date = pastDay(dto.date);
+    const lines = dto.lines.map((l) => ({ ...l, qty: round3(l.qty) })).filter((l) => l.qty.greaterThan(0));
+    if (!lines.length) throw DomainError.badRequest('Nothing returned.');
+    if (new Set(lines.map((l) => l.productId)).size !== lines.length) throw DomainError.badRequest('An item is in the list twice.');
+    return this.prisma.tx(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Invoice" WHERE id = ${dto.invoiceId}::uuid FOR UPDATE`;
+      const inv = await tx.invoice.findUnique({ where: { id: dto.invoiceId }, select: { id: true, no: true, status: true, dealerId: true, sample: true, stockOnDelivery: true } });
+      if (!inv || inv.status !== 'final') throw DomainError.notFound('That bill');
+      if (inv.dealerId !== dto.dealerId) throw DomainError.badRequest('That bill belongs to another dealer.');
+      const { out, back } = await this.outAndBack(tx, inv.id, inv.stockOnDelivery);
+      for (const l of lines) {
+        const can = (out.get(l.productId) ?? d(0)).minus(back.get(l.productId) ?? d(0));
+        if (l.qty.greaterThan(can)) throw DomainError.badRequest(`Only ${fmtQ(can)} of that item can come back on ${inv.no}.`);
+      }
+      await lockProducts(tx, lines.map((l) => l.productId));
+      const no = docNo('RT', await nextNo(tx, 'rt'));
+      const r = await tx.salesReturn.create({
+        data: {
+          no, date, invoiceId: inv.id, dealerId: inv.dealerId, condition: dto.condition, credit: round2(dto.credit), reason: dto.reason, note: dto.note,
+          sample: inv.sample, createdBy: who.userId, lines: { create: lines.map((l) => ({ productId: l.productId, qty: l.qty, price: round2(l.price) })) },
+        },
+        include: { lines: true },
+      });
+      if (dto.condition === 'restock' && !inv.sample) {
+        for (const l of lines) await moveStock(tx, { productId: l.productId, qty: l.qty, kind: 'return_in', date, refType: 'SalesReturn', refId: r.id, refNo: `${no} · ${inv.no}`, by: who.userId });
+      }
+      await bumpBooksVersion(tx);
+      await this.audit.inTx(tx, who, { action: 'return.recorded', target: `return:${r.id}`, detail: { no, invoiceId: inv.id, credit: dto.credit } });
+      return r;
+    });
+  }
+
+  async listReturns(who: AuthUser, q: ReturnListQueryDto) {
+    requireLevel(who, ['deliveries', 'sell', 'dealers'], 'view');
+    const where: Prisma.SalesReturnWhereInput = {
+      ...(q.dealerId ? { dealerId: q.dealerId } : {}),
+      ...(q.invoiceId ? { invoiceId: q.invoiceId } : {}),
+      ...(dayRange(q.from, q.to) ? { date: dayRange(q.from, q.to) } : {}),
+      ...(q.q ? { OR: [{ no: { contains: q.q, mode: 'insensitive' } }, { reason: { contains: q.q, mode: 'insensitive' } }, { invoice: { no: { contains: q.q, mode: 'insensitive' } } }] } : {}),
+    };
+    const [rows, total, reasons] = await Promise.all([
+      this.prisma.salesReturn.findMany({ where, orderBy: [{ date: 'desc' }, { createdAt: 'desc' }], ...skipTake(q), include: { lines: { include: { product: { select: { name: true, unit: true } } } }, dealer: { select: { name: true } }, invoice: { select: { no: true } } } }),
+      this.prisma.salesReturn.count({ where }),
+      this.prisma.salesReturn.groupBy({ by: ['reason'], where: { ...where, sample: false }, _count: { _all: true }, _sum: { credit: true } }),
+    ]);
+    return { ...toPage(rows, total, q), reasons: reasons.map((r) => ({ reason: r.reason, count: r._count._all, credit: r._sum.credit ?? d(0) })).sort((a, b) => b.count - a.count) };
+  }
+
+  /** Delivery status of a bill: pending, partial, delivered or closed. */
+  static statusOf(lines: { qty: Dec }[], delivered: Dec, closed: Dec, toGo: Dec): 'pending' | 'partial' | 'delivered' | 'closed' {
+    const billed = lines.reduce((a, l) => a.plus(l.qty), d(0));
+    if (toGo.lessThanOrEqualTo(0)) return closed.greaterThan(0) ? 'closed' : 'delivered';
+    return delivered.plus(closed).isZero() || billed.equals(toGo) ? 'pending' : 'partial';
+  }
+
+}

@@ -1,0 +1,5 @@
+{
+  // This project uses Prisma 6 (package.json). Without this, the Prisma extension checks the
+  // schema with Prisma 7 rules and wrongly marks `url` / `directUrl` as errors.
+  "prisma.pinToPrisma6": true
+}

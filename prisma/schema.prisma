@@ -1,0 +1,2203 @@
+// Star Bangla Trading: PostgreSQL schema for the NestJS backend.
+// Money is Decimal(14,2), quantities Decimal(14,3), business days are DATE, moments are timestamptz.
+//
+// ONE company, MANY roles. Based on docs/backend/02, with these exin-be changes:
+//   - single company: no tenantId anywhere; the company profile is the one-row `Company` table;
+//   - roles: one Superadmin, any number of Admins, and roles with per-screen access (Role.perms);
+//   - users sign in by email OR phone (both optional, at least one required, each unique);
+//   - accounts can be put on hold (AccountStatus) and lock after repeated wrong passwords;
+//   - StoredFile keeps a SHA-256 of the bytes stored in Cloudinary;
+//   - ScanLog records every barcode scan at the warehouse, delivery and returns desks.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// Prisma 6.19 (pinned in package.json). The URLs MUST stay here – Prisma 6 has no prisma.config.ts
+// datasource. Do not apply the VS Code Prisma extension's "move to prisma.config.ts" quick fix:
+// that is a Prisma 7 rule. src/infra/prisma/schema.spec.ts fails if these lines go missing.
+//   DATABASE_URL  the app's connection. On Neon: the POOLED address (host contains "-pooler").
+//   DIRECT_URL    migrations only. On Neon: the DIRECT address (same, without "-pooler").
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+/**
+ * ======================================================================= enums
+ */
+
+/// exin-be: an account on hold cannot sign in, and its sessions are ended when the hold is placed.
+enum AccountStatus {
+  active
+  on_hold
+}
+
+/// exin-be: an email's place in the outbox (see EmailMessage).
+enum EmailStatus {
+  queued
+  sending
+  sent
+  failed
+}
+
+/// exin-be: where a barcode was scanned.
+enum ScanMode {
+  lookup
+  factory_receive
+  purchase_receive
+  delivery
+  return_in
+  stock_count
+}
+
+enum BusinessType {
+  general
+  /// Garments and textiles: style, buyer, PO, size, fabric and GSM fields; back-to-back LC and UD documents.
+  garments
+  food
+  machinery
+  electronics
+  toys
+  medical
+}
+
+enum CustomEntity {
+  product
+  supplier
+  dealer
+  shipment
+  factoryOrder
+}
+
+enum FieldType {
+  text
+  number
+  date
+  select
+}
+
+enum ProductKind {
+  finished
+  raw
+  packaging
+}
+
+enum ProductSource {
+  supplier
+  import
+  factory
+  workshop
+}
+
+enum StockMoveKind {
+  opening
+  adjustment
+  purchase
+  import_in
+  export_out
+  factory_material_out
+  factory_material_back
+  factory_receipt
+  production_in
+  production_material_out
+  delivery
+  delivery_undo
+  return_in
+  /// exin-be: a move between two of our warehouses (one out, one in; the total does not change)
+  transfer_out
+  transfer_in
+}
+
+/// 1 in the app: we supply raw materials and pay a making charge. 2: the factory supplies everything.
+enum FactoryOrderType {
+  material_supplied
+  direct
+}
+
+enum EstimateStatus {
+  draft
+  sent
+  approved
+  rejected
+  ordered
+}
+
+enum SettlementKind {
+  returned
+  wasted
+}
+
+enum SupplierTerms {
+  credit
+  cash
+}
+
+enum Direction {
+  inbound  @map("import")
+  outbound @map("export")
+}
+
+enum DealerTerms {
+  credit
+  cod
+}
+
+enum InvoiceStatus {
+  draft
+  final
+}
+
+enum QuoteStatus {
+  draft
+  sent
+  approved
+  rejected
+  invoiced
+}
+
+enum DeliveryVia {
+  own
+  courier
+  pickup
+  hired
+}
+
+enum ReturnCondition {
+  restock
+  damaged
+}
+
+enum MessageKind {
+  estimate
+  invoice
+  payment
+  reminder
+  occasional
+  delivery
+}
+
+enum MessageChannel {
+  whatsapp
+  sms
+}
+
+enum MessageStatus {
+  queued
+  sent
+  opened
+  failed
+}
+
+enum VehicleType {
+  truck
+  covered_van @map("covered-van")
+  pickup
+  van
+  motorcycle
+  boat
+  other
+}
+
+enum VehicleOwnership {
+  own
+  rented
+}
+
+enum PaperKey {
+  fitness
+  taxToken
+  insurance
+  routePermit
+  license
+}
+
+enum TripPurpose {
+  delivery
+  pickup
+  transfer
+  other
+}
+
+enum TripStatus {
+  planned
+  on_the_way @map("on-the-way")
+  done
+  cancelled
+}
+
+enum TransportCostKind {
+  fuel              @map("Fuel")
+  hire_charge       @map("Hire charge")
+  freight_warehouse @map("Freight to warehouse")
+  vehicle_rent      @map("Vehicle rent")
+  driver_allowance  @map("Driver allowance")
+  loading           @map("Loading and unloading")
+  toll_parking      @map("Toll and parking")
+  repair            @map("Repair")
+  servicing         @map("Servicing")
+  tyres_parts       @map("Tyres and parts")
+  papers_tax        @map("Papers and tax")
+  insurance         @map("Insurance")
+  other             @map("Other")
+}
+
+enum CourierProvider {
+  steadfast
+  pathao
+  redx
+  manual
+  demo
+}
+
+enum PayType {
+  salary
+  sales
+  daily
+  contract
+}
+
+enum StaffKind {
+  staff
+  worker
+}
+
+enum DayStatus {
+  present
+  half
+  absent
+  leave
+}
+
+enum JobEventKind {
+  joined
+  role
+  pay
+  department
+  contract
+  note
+  left
+  rejoined
+  transfer
+}
+
+enum CommissionOn {
+  sales
+  collection
+}
+
+enum PayrollKind {
+  salary
+  commission
+  wage
+  contract
+}
+
+enum DepreciationMethod {
+  straight
+  declining
+  none
+}
+
+enum AssetStatus {
+  active
+  disposed
+}
+
+enum InvestorStatus {
+  active
+  exited
+}
+
+enum InvestorTxnKind {
+  invest
+  withdraw
+  share
+  payout
+  reinvest
+}
+
+enum TaxKind {
+  vat
+  gst
+  sales
+  sd
+  withholding
+  income
+  other
+}
+
+enum TaxAppliesTo {
+  sales
+  purchases
+  both
+}
+
+enum ChangeArea {
+  vat
+  tax
+  costing
+  currency
+  expense
+  other
+}
+
+enum ExpenseFrequency {
+  daily
+  weekly
+  monthly
+  yearly
+  variable
+}
+
+enum ExpenseEntryKind {
+  bill
+  payment
+  adjustment
+}
+
+enum IntegrationKind {
+  courier
+  messaging
+}
+
+/**
+ * ======================================================================= company, people, sign-in
+ */
+
+/// The company profile and settings. Exactly one row (id = 1, CHECK in prisma/sql/01).
+model Company {
+  id                Int            @id @default(1)
+  name              String
+  tagline           String         @default("")
+  phone             String         @default("")
+  address           String         @default("")
+  invoicePrefix     String         @default("")
+  invoiceNote       String         @default("")
+  logoUrl           String         @default("")
+  salesTarget       Decimal?       @db.Decimal(14, 2)
+  openingCash       Decimal        @default(0) @db.Decimal(14, 2)
+  /// Opening money in bank and wallets, out of openingCash, e.g. Bank 290000 and bKash 35000.
+  openingAccounts   Json           @default("{}")
+  /// TaxSettings: country, currency { code, symbol, grouping }, taxNo, salesDefault (rate ids), pricesIncludeTax.
+  taxSettings       Json?
+  businessTypes     BusinessType[] @default([general])
+  /// CourierSettings from types.ts (provider, autoBook, enabled, testMode). Keys live in IntegrationSecret.
+  courierSettings   Json?
+  /// MessagingSettings from types.ts (whatsapp, sms, auto, reminderDays, templates, testMode, lastReminderRun).
+  messagingSettings Json?
+  /// exin-be: leave days per kind per year, e.g. { "casual": 10, "sick": 14 }.
+  leaveQuota        Json           @default("{}")
+  /// Goes up by one on every committed change, so the app knows when to refresh.
+  booksVersion      Int            @default(1)
+  createdAt         DateTime       @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime       @updatedAt @db.Timestamptz(3)
+}
+
+/// A person who signs in, by email or by phone, with the password the Superadmin or an admin set.
+/// Email and phone are each optional but at least one is required (CHECK in prisma/sql/01).
+model User {
+  id                String        @id @default(uuid()) @db.Uuid
+  name              String
+  /// Stored lower-case.
+  email             String?       @unique
+  /// Digits only, international form, e.g. 8801711223344.
+  phone             String?       @unique
+  passwordHash      String
+  roleId            String        @db.Uuid
+  role              Role          @relation(fields: [roleId], references: [id], onDelete: Restrict)
+  employeeId        String?       @db.Uuid
+  employee          Employee?     @relation(fields: [employeeId], references: [id], onDelete: SetNull)
+  status            AccountStatus @default(active)
+  holdReason        String?
+  heldAt            DateTime?     @db.Timestamptz(3)
+  /// Id of the user who placed the hold.
+  heldBy            String?
+  failedLogins      Int           @default(0)
+  lockedUntil       DateTime?     @db.Timestamptz(3)
+  lastLoginAt       DateTime?     @db.Timestamptz(3)
+  passwordChangedAt DateTime      @default(now()) @db.Timestamptz(3)
+  /// Id of the user who created the account (null for the Superadmin, made by the setup script).
+  createdBy         String?
+  /// Original id from the JSON books (u1, u2…), kept for migration.
+  legacyId          String?
+  createdAt         DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime      @updatedAt @db.Timestamptz(3)
+  sessions          Session[]
+  passwordResets    PasswordReset[]
+
+  @@index([status])
+  @@index([roleId])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([employeeId])
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "user_name_trgm")
+}
+
+/// "Forgot password": a 6-digit code emailed to the account. Only a keyed hash of the code is kept
+/// (src/modules/password/domain/reset-code.ts). Short-lived, a few tries, single use.
+model PasswordReset {
+  id        String    @id @db.Uuid
+  userId    String    @db.Uuid
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// HMAC-SHA256(AUTH_CODE_SECRET, id + code), hex
+  codeHash  String
+  attempts  Int       @default(0)
+  expiresAt DateTime  @db.Timestamptz(3)
+  usedAt    DateTime? @db.Timestamptz(3)
+  ip        String    @default("")
+  createdAt DateTime  @default(now()) @db.Timestamptz(3)
+
+  @@index([userId, createdAt])
+  @@index([expiresAt])
+}
+
+/// A signed-in token, stored as its SHA-256 digest – never the token itself.
+model Session {
+  id          String   @id @default(uuid()) @db.Uuid
+  tokenDigest String   @unique
+  userId      String   @db.Uuid
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt   DateTime @db.Timestamptz(3)
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+  lastSeenAt  DateTime @default(now()) @db.Timestamptz(3)
+  ip          String   @default("")
+  userAgent   String   @default("")
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+/// What a group of people may do.
+///   superadmin  system role, exactly ONE user (unique index in prisma/sql/01), can do everything
+///   admin       system role, any number of users, can do everything except manage admins
+///   others      'accountant', 'sales', 'warehouse', 'staff' or a generated key: per-screen access
+model Role {
+  /// The two system roles have fixed ids (src/modules/roles/permissions.ts → SYSTEM_ROLES).
+  id     String  @id @default(uuid()) @db.Uuid
+  key    String  @unique
+  name   String
+  system Boolean @default(false)
+  /// Partial<Record<PageId, 'none'|'view'|'edit'>>, read with roleLevel() (same rules as the app).
+  perms  Json    @default("{}")
+  /// { cost?: boolean, profit?: boolean } – may this role see buying prices and profit (docs 04 §4.20).
+  see    Json    @default("{}")
+  users  User[]
+}
+
+model FieldDef {
+  id       String       @id @default(uuid()) @db.Uuid
+  entity   CustomEntity
+  label    String
+  type     FieldType
+  options  String[]     @default([])
+  position Int          @default(0)
+
+  @@index([entity])
+}
+
+/// Counters for business numbers: inv, fo, imp, exp, pb, trip, est, qt, dl, cl, rt, barcode.
+model Counter {
+  key  String @id
+  next Int    @default(1)
+}
+
+/**
+ * ======================================================================= stock
+ */
+
+model Category {
+  id       String     @id @default(uuid()) @db.Uuid
+  name     String
+  parentId String?    @db.Uuid
+  parent   Category?  @relation("CategoryTree", fields: [parentId], references: [id], onDelete: Restrict)
+  children Category[] @relation("CategoryTree")
+  products Product[]
+  legacyId String?
+
+  @@index([parentId])
+}
+
+model Product {
+  id         String          @id @default(uuid()) @db.Uuid
+  code       String          @default("")
+  name       String
+  categoryId String?         @db.Uuid
+  category   Category?       @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  kind       ProductKind     @default(finished)
+  unit       String
+  pack       String          @default("")
+  /// Cost per unit in Tk (moving average / landed cost, see 04).
+  cost       Decimal         @default(0) @db.Decimal(14, 2)
+  price      Decimal         @default(0) @db.Decimal(14, 2)
+  /// Units in the warehouse. Changed only together with a StockMove row.
+  stock      Decimal         @default(0) @db.Decimal(14, 3)
+  lowAt      Decimal         @default(0) @db.Decimal(14, 3)
+  sources    ProductSource[] @default([])
+  archived   Boolean         @default(false)
+  /// Printed on labels and scanned; null: the code is used. Unique when set (partial index).
+  barcode    String?
+  /// Units per carton, for carton labels ("CODE*24").
+  perCarton  Decimal?        @db.Decimal(14, 3)
+  custom     Json            @default("{}")
+  legacyId   String?
+  createdAt  DateTime        @default(now()) @db.Timestamptz(3)
+  updatedAt  DateTime        @updatedAt @db.Timestamptz(3)
+
+  suppliers           ProductSupplier[]
+  recipe              RecipeLine[]         @relation("RecipeOf")
+  usedInRecipes       RecipeLine[]         @relation("RecipeMaterial")
+  stockMoves          StockMove[]
+  adjustments         StockAdjustment[]
+  productions         Production[]
+  productionMaterials ProductionMaterial[]
+  estimates           FactoryEstimate[]
+  estimateMaterials   EstimateMaterial[]
+  factoryOrders       FactoryOrder[]
+  orderMaterials      OrderMaterial[]
+  settlements         MaterialSettlement[]
+  purchases           Purchase[]
+  shipments           Shipment[]
+  quoteLines          QuoteLine[]
+  invoiceLines        InvoiceLine[]
+  deliveryLines       DeliveryLine[]
+  returnLines         ReturnLine[]
+
+  @@index([kind, archived])
+  @@index([categoryId])
+  @@index([name])
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "product_name_trgm")
+}
+
+model ProductSupplier {
+  productId  String   @db.Uuid
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  supplierId String   @db.Uuid
+  supplier   Supplier @relation(fields: [supplierId], references: [id], onDelete: Cascade)
+
+  @@id([productId, supplierId])
+  @@index([supplierId])
+}
+
+/// How much of a material goes into one unit of a finished product.
+model RecipeLine {
+  id         String  @id @default(uuid()) @db.Uuid
+  productId  String  @db.Uuid
+  product    Product @relation("RecipeOf", fields: [productId], references: [id], onDelete: Cascade)
+  materialId String  @db.Uuid
+  material   Product @relation("RecipeMaterial", fields: [materialId], references: [id], onDelete: Restrict)
+  qty        Decimal @db.Decimal(14, 3)
+
+  @@unique([productId, materialId])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([materialId])
+}
+
+/// Append-only stock ledger. SUM(qty) per product equals Product.stock (checked nightly, see 04 §4.2).
+model StockMove {
+  id        String        @id @default(uuid()) @db.Uuid
+  productId String        @db.Uuid
+  product   Product       @relation(fields: [productId], references: [id], onDelete: Restrict)
+  date      DateTime      @db.Date
+  /// Signed: + into the warehouse, − out of it.
+  qty       Decimal       @db.Decimal(14, 3)
+  kind      StockMoveKind
+  /// Cost per unit at the time, for stock valuation history.
+  unitCost  Decimal?      @db.Decimal(14, 2)
+  /// What caused it: 'Delivery', 'Purchase', 'FactoryReceipt'… and that row's id.
+  refType   String
+  refId     String        @db.Uuid
+  /// Human reference shown in stock history: 'DL-58', 'FO-12', 'IMP-007'.
+  refNo     String        @default("")
+  /// exin-be: the warehouse the goods went into or came out of; null = the main warehouse.
+  siteId    String?       @db.Uuid
+  createdAt DateTime      @default(now()) @db.Timestamptz(3)
+  createdBy String?       @db.Uuid
+
+  @@index([productId, date])
+  @@index([refType, refId])
+  @@index([productId, siteId])
+}
+
+model StockAdjustment {
+  id        String   @id @default(uuid()) @db.Uuid
+  date      DateTime @db.Date
+  productId String   @db.Uuid
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Restrict)
+  qty       Decimal  @db.Decimal(14, 3)
+  reason    String
+  note      String   @default("")
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([date])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([productId])
+}
+
+/// Finished goods made in our own workshop.
+model Production {
+  id        String               @id @default(uuid()) @db.Uuid
+  date      DateTime             @db.Date
+  productId String               @db.Uuid
+  product   Product              @relation(fields: [productId], references: [id], onDelete: Restrict)
+  qty       Decimal              @db.Decimal(14, 3)
+  extraCost Decimal              @default(0) @db.Decimal(14, 2)
+  note      String               @default("")
+  materials ProductionMaterial[]
+  createdAt DateTime             @default(now()) @db.Timestamptz(3)
+
+  @@index([date])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([productId])
+}
+
+model ProductionMaterial {
+  id           String     @id @default(uuid()) @db.Uuid
+  productionId String     @db.Uuid
+  production   Production @relation(fields: [productionId], references: [id], onDelete: Cascade)
+  productId    String     @db.Uuid
+  product      Product    @relation(fields: [productId], references: [id], onDelete: Restrict)
+  qty          Decimal    @db.Decimal(14, 3)
+
+  // foreign keys (Postgres does not index them by itself)
+  @@index([productionId])
+  @@index([productId])
+}
+
+/**
+ * ======================================================================= factory orders
+ */
+
+model Factory {
+  id        String            @id @default(uuid()) @db.Uuid
+  name      String
+  contact   String            @default("")
+  phone     String            @default("")
+  address   String            @default("")
+  makes     String            @default("")
+  archived  Boolean           @default(false)
+  // contact, address and papers (PartyDetails in shared/domain/types.ts)
+  altPhone     String?
+  email        String?
+  website      String?
+  area         String?
+  city         String?
+  district     String?
+  country      String?
+  postCode     String?
+  tradeLicense String?
+  taxNo        String?
+  bank         String?
+  note         String?
+  legacyId  String?
+  estimates FactoryEstimate[]
+  orders    FactoryOrder[]
+
+  @@index([name])
+}
+
+model FactoryEstimate {
+  id         String             @id @default(uuid()) @db.Uuid
+  /// EST-… from Counter('est').
+  no         String
+  date       DateTime           @db.Date
+  factoryId  String             @db.Uuid
+  factory    Factory            @relation(fields: [factoryId], references: [id], onDelete: Restrict)
+  type       FactoryOrderType
+  productId  String             @db.Uuid
+  product    Product            @relation(fields: [productId], references: [id], onDelete: Restrict)
+  qty        Decimal            @db.Decimal(14, 3)
+  rate       Decimal            @db.Decimal(14, 2)
+  wanted     DateTime?          @db.Date
+  validUntil DateTime?          @db.Date
+  note       String             @default("")
+  status     EstimateStatus     @default(draft)
+  sentOn     DateTime?          @db.Date
+  answeredOn DateTime?          @db.Date
+  answer     String?
+  materials  EstimateMaterial[]
+  order      FactoryOrder?
+  createdAt  DateTime           @default(now()) @db.Timestamptz(3)
+
+  @@unique([no])
+  @@index([status])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([factoryId])
+  @@index([productId])
+}
+
+model EstimateMaterial {
+  id         String          @id @default(uuid()) @db.Uuid
+  estimateId String          @db.Uuid
+  estimate   FactoryEstimate @relation(fields: [estimateId], references: [id], onDelete: Cascade)
+  productId  String          @db.Uuid
+  product    Product         @relation(fields: [productId], references: [id], onDelete: Restrict)
+  qty        Decimal         @db.Decimal(14, 3)
+
+  // foreign keys (Postgres does not index them by itself)
+  @@index([estimateId])
+  @@index([productId])
+}
+
+model FactoryOrder {
+  id          String               @id @default(uuid()) @db.Uuid
+  /// FO-… from Counter('fo').
+  no          String
+  factoryId   String               @db.Uuid
+  factory     Factory              @relation(fields: [factoryId], references: [id], onDelete: Restrict)
+  type        FactoryOrderType
+  productId   String               @db.Uuid
+  product     Product              @relation(fields: [productId], references: [id], onDelete: Restrict)
+  /// Current quantity and rate; changes are kept in OrderAmendment.
+  qty         Decimal              @db.Decimal(14, 3)
+  rate        Decimal              @db.Decimal(14, 2)
+  placed      DateTime             @db.Date
+  expected    DateTime?            @db.Date
+  estimateId  String?              @unique @db.Uuid
+  estimate    FactoryEstimate?     @relation(fields: [estimateId], references: [id], onDelete: SetNull)
+  custom      Json                 @default("{}")
+  createdAt   DateTime             @default(now()) @db.Timestamptz(3)
+  materials   OrderMaterial[]
+  receipts    FactoryReceipt[]
+  bills       FactoryBill[]
+  payments    FactoryPayment[]
+  amendments  OrderAmendment[]
+  settlements MaterialSettlement[]
+  expenses    Expense[]
+  trips       Trip[]
+
+  @@unique([no])
+  @@index([factoryId])
+  @@index([placed])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([productId])
+}
+
+/// Raw material handed to the factory for a type-1 order. Leaves our stock when the order is placed.
+model OrderMaterial {
+  id        String       @id @default(uuid()) @db.Uuid
+  orderId   String       @db.Uuid
+  order     FactoryOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId String       @db.Uuid
+  product   Product      @relation(fields: [productId], references: [id], onDelete: Restrict)
+  given     Decimal      @db.Decimal(14, 3)
+
+  // foreign keys (Postgres does not index them by itself)
+  @@index([orderId])
+  @@index([productId])
+}
+
+/// One lot (shipment) arriving from the factory. An order can have many.
+model FactoryReceipt {
+  id            String        @id @default(uuid()) @db.Uuid
+  orderId       String        @db.Uuid
+  order         FactoryOrder  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  date          DateTime      @db.Date
+  challan       String        @default("")
+  qty           Decimal       @db.Decimal(14, 3)
+  damaged       Decimal       @default(0) @db.Decimal(14, 3)
+  note          String        @default("")
+  freight       Decimal?      @db.Decimal(14, 2)
+  /// true: freight goes into the product's cost per unit; false: a plain transport expense only.
+  freightInCost Boolean?
+  /// Warehouse the goods went into; null = the main one.
+  siteId        String?       @db.Uuid
+  /// Who confirmed the goods in (an admin or someone with Warehouse edit access).
+  by            String?
+  bills         FactoryBill[]
+  createdAt     DateTime      @default(now()) @db.Timestamptz(3)
+
+  @@index([orderId])
+}
+
+model FactoryBill {
+  id        String          @id @default(uuid()) @db.Uuid
+  orderId   String          @db.Uuid
+  order     FactoryOrder    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  date      DateTime        @db.Date
+  billNo    String
+  amount    Decimal         @db.Decimal(14, 2)
+  receiptId String?         @db.Uuid
+  receipt   FactoryReceipt? @relation(fields: [receiptId], references: [id], onDelete: SetNull)
+  createdAt DateTime        @default(now()) @db.Timestamptz(3)
+
+  @@index([orderId])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([receiptId])
+}
+
+/// Advance, partial or final payment to a factory. The payment history is printed and shared on WhatsApp.
+model FactoryPayment {
+  id          String       @id @default(uuid()) @db.Uuid
+  orderId     String       @db.Uuid
+  order       FactoryOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  date        DateTime     @db.Date
+  amount      Decimal      @db.Decimal(14, 2)
+  method      String
+  note        String       @default("")
+  /// [{ id, name, type, size }] of StoredFile rows: receipts and slips.
+  attachments Json?
+  createdAt   DateTime     @default(now()) @db.Timestamptz(3)
+
+  @@index([date])
+  @@index([orderId])
+  @@index([attachments(ops: JsonbPathOps)], type: Gin, map: "factory_payment_files")
+}
+
+model OrderAmendment {
+  id        String       @id @default(uuid()) @db.Uuid
+  orderId   String       @db.Uuid
+  order     FactoryOrder @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  date      DateTime     @db.Date
+  fromQty   Decimal      @db.Decimal(14, 3)
+  toQty     Decimal      @db.Decimal(14, 3)
+  fromRate  Decimal      @db.Decimal(14, 2)
+  toRate    Decimal      @db.Decimal(14, 2)
+  reason    String
+  createdAt DateTime     @default(now()) @db.Timestamptz(3)
+
+  @@index([orderId])
+}
+
+model MaterialSettlement {
+  id        String         @id @default(uuid()) @db.Uuid
+  orderId   String         @db.Uuid
+  order     FactoryOrder   @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  date      DateTime       @db.Date
+  productId String         @db.Uuid
+  product   Product        @relation(fields: [productId], references: [id], onDelete: Restrict)
+  qty       Decimal        @db.Decimal(14, 3)
+  kind      SettlementKind
+  note      String         @default("")
+  createdAt DateTime       @default(now()) @db.Timestamptz(3)
+
+  @@index([orderId])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([productId])
+}
+
+/**
+ * ======================================================================= suppliers
+ */
+
+model Supplier {
+  id        String            @id @default(uuid()) @db.Uuid
+  name      String
+  contact   String            @default("")
+  phone     String            @default("")
+  address   String            @default("")
+  goods     String            @default("")
+  terms     SupplierTerms     @default(credit)
+  days      Int               @default(0)
+  opening   Decimal           @default(0) @db.Decimal(14, 2)
+  custom    Json              @default("{}")
+  // contact, address and papers (PartyDetails in shared/domain/types.ts)
+  altPhone     String?
+  email        String?
+  website      String?
+  area         String?
+  city         String?
+  district     String?
+  country      String?
+  postCode     String?
+  tradeLicense String?
+  taxNo        String?
+  bank         String?
+  note         String?
+  legacyId  String?
+  products  ProductSupplier[]
+  purchases Purchase[]
+  payments  SupplierPayment[]
+
+  @@index([name])
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "supplier_name_trgm")
+}
+
+model Purchase {
+  id         String            @id @default(uuid()) @db.Uuid
+  billNo     String            @default("")
+  supplierId String            @db.Uuid
+  supplier   Supplier          @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  date       DateTime          @db.Date
+  productId  String            @db.Uuid
+  product    Product           @relation(fields: [productId], references: [id], onDelete: Restrict)
+  qty        Decimal           @db.Decimal(14, 3)
+  rate       Decimal           @db.Decimal(14, 2)
+  terms      SupplierTerms
+  /// Input VAT charged by the supplier, on top of qty × rate.
+  tax        Decimal?          @db.Decimal(14, 2)
+  /// Warehouse the goods go into; null = the main one.
+  siteId     String?           @db.Uuid
+  /// true while the warehouse has not counted the goods in: the bill counts as owed, the goods not as stock.
+  pending    Boolean           @default(false)
+  /// When the supplier said the goods will come (pending bills only).
+  expected   DateTime?         @db.Date
+  /// Who entered the bill.
+  enteredBy  String?
+  /// Set when the goods are confirmed in (confirmPurchase).
+  recvDate   DateTime?         @db.Date
+  recvBy     String?
+  /// Short or damaged: kept out of stock, must be less than qty, needs recvNote.
+  recvShort  Decimal?          @db.Decimal(14, 3)
+  recvNote   String?
+  payments   SupplierPayment[]
+  createdAt  DateTime          @default(now()) @db.Timestamptz(3)
+
+  @@index([supplierId, date])
+  @@index([date])
+  @@index([pending])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([productId])
+}
+
+model SupplierPayment {
+  id          String    @id @default(uuid()) @db.Uuid
+  supplierId  String    @db.Uuid
+  supplier    Supplier  @relation(fields: [supplierId], references: [id], onDelete: Restrict)
+  purchaseId  String?   @db.Uuid
+  purchase    Purchase? @relation(fields: [purchaseId], references: [id], onDelete: SetNull)
+  date        DateTime  @db.Date
+  amount      Decimal   @db.Decimal(14, 2)
+  method      String
+  note        String    @default("")
+  /// [{ id, name, type, size }] of StoredFile rows: receipts and slips.
+  attachments Json?
+  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
+
+  @@index([supplierId, date])
+  @@index([date])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([purchaseId])
+  @@index([attachments(ops: JsonbPathOps)], type: Gin, map: "supplier_payment_files")
+}
+
+/**
+ * ======================================================================= import and export shipments, customs
+ */
+
+model Shipment {
+  id          String         @id @default(uuid()) @db.Uuid
+  /// IMP-007 or EXP-003.
+  no          String
+  direction   Direction
+  /// Supplier abroad for imports, buyer abroad for exports.
+  party       String
+  country     String         @default("")
+  productId   String?        @db.Uuid
+  product     Product?       @relation(fields: [productId], references: [id], onDelete: SetNull)
+  productName String
+  qty         Decimal        @db.Decimal(14, 3)
+  unit        String
+  lcNo        String         @default("")
+  bank        String         @default("")
+  usd         Decimal        @default(0) @db.Decimal(14, 2)
+  /// Tk per USD.
+  rate        Decimal        @default(0) @db.Decimal(10, 4)
+  /// Cost per unit of exported goods, fixed when they leave the warehouse.
+  unitCost    Decimal?       @db.Decimal(14, 2)
+  /// exin-be: the warehouse an import went into (null = the main one).
+  siteId      String?        @db.Uuid
+  custom      Json           @default("{}")
+  createdAt   DateTime       @default(now()) @db.Timestamptz(3)
+  costs       ShipmentCost[]
+  steps       ShipmentStep[]
+  customs     CustomsInfo?
+  trips       Trip[]
+
+  @@unique([no])
+  @@index([direction])
+  /// Transport mode, Incoterm, payment terms, ports, carrier, B/L or AWB, containers, LC details,
+  /// export incentive and proceeds (TradeInfo in shared/domain/types.ts). Fields used in queries
+  /// (mode, incoterm, payment, lcExpiry, eta) are worth promoting to columns.
+  trade        Json?
+  // foreign keys (Postgres does not index them by itself)
+  @@index([productId])
+}
+
+/// lc, shipped, port, customs, warehouse (import) or contract, ready, customs, shipped, paid (export).
+model ShipmentStep {
+  shipmentId String    @db.Uuid
+  shipment   Shipment  @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  key        String
+  date       DateTime? @db.Date
+  expected   DateTime? @db.Date
+  /// Note written in the confirmation popup (≤ 500 chars) and who confirmed the step.
+  note       String?
+  by         String?
+
+  @@id([shipmentId, key])
+}
+
+model ShipmentCost {
+  id         String   @id @default(uuid()) @db.Uuid
+  shipmentId String   @db.Uuid
+  shipment   Shipment @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  date       DateTime @db.Date
+  type       String
+  amount     Decimal  @db.Decimal(14, 2)
+  method     String
+  /// freight | bank | port | clearance | duty | inland | other
+  group      String   @default("other")
+  /// VAT, AT and AIT claimed back: kept out of landed cost.
+  recoverable Boolean @default(false)
+  note       String?
+  /// exin-be: a refundable customs deposit (re-export) came back on this day.
+  refundedOn DateTime? @db.Date
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([date])
+  @@index([shipmentId])
+}
+
+model CustomsInfo {
+  shipmentId      String    @id @db.Uuid
+  shipment        Shipment  @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  hsCode          String    @default("")
+  port            String    @default("")
+  cnf             String    @default("")
+  boeNo           String    @default("")
+  boeDate         DateTime? @db.Date
+  container       String    @default("")
+  /// Assessable value in Tk. 0 = work it out from invoice value, freight and insurance.
+  av              Decimal   @default(0) @db.Decimal(14, 2)
+  /// Partial<Record<'cd'|'rd'|'sd'|'vat'|'ait'|'at', number>> (percent).
+  rates           Json      @default("{}")
+  freeUntil       DateTime? @db.Date
+  demurragePerDay Decimal?  @db.Decimal(14, 2)
+  /// Partial<Record<CustomsStage, ISODate>>.
+  stages          Json      @default("{}")
+  /// Record<document name, received?>.
+  docs            Json      @default("{}")
+  /// Partial<Record<CustomsStage, { note?: string; by?: string }>>: what was written when each stage was confirmed.
+  stageNotes      Json      @default("{}")
+}
+
+/**
+ * ======================================================================= selling
+ */
+
+model Dealer {
+  id          String        @id @default(uuid()) @db.Uuid
+  name        String
+  owner       String        @default("")
+  phone       String        @default("")
+  area        String        @default("")
+  address     String        @default("")
+  opening     Decimal       @default(0) @db.Decimal(14, 2)
+  terms       DealerTerms   @default(credit)
+  creditLimit Decimal       @default(0) @db.Decimal(14, 2)
+  days        Int           @default(0)
+  salesId     String?       @db.Uuid
+  salesPerson Employee?     @relation(fields: [salesId], references: [id], onDelete: SetNull)
+  courier     Boolean       @default(false)
+  sample      Boolean       @default(false)
+  custom      Json          @default("{}")
+  legacyId    String?
+  quotes      SalesQuote[]
+  invoices    Invoice[]
+  deliveries  Delivery[]
+  returns     SalesReturn[]
+  collections Collection[]
+  messages    MessageLog[]
+  parcels     Parcel[]
+  trips       Trip[]
+
+  @@index([name])
+  @@index([area])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([salesId])
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "dealer_name_trgm")
+}
+
+model SalesQuote {
+  id         String      @id @default(uuid()) @db.Uuid
+  /// QT-… from Counter('qt').
+  no         String
+  date       DateTime    @db.Date
+  dealerId   String      @db.Uuid
+  dealer     Dealer      @relation(fields: [dealerId], references: [id], onDelete: Restrict)
+  soldById   String?     @db.Uuid
+  soldBy     Employee?   @relation(fields: [soldById], references: [id], onDelete: SetNull)
+  terms      DealerTerms
+  discount   Decimal     @default(0) @db.Decimal(14, 2)
+  validUntil DateTime?   @db.Date
+  note       String      @default("")
+  status     QuoteStatus @default(draft)
+  sentOn     DateTime?   @db.Date
+  answeredOn DateTime?   @db.Date
+  answer     String?
+  invoice    Invoice?
+  lines      QuoteLine[]
+  createdAt  DateTime    @default(now()) @db.Timestamptz(3)
+
+  @@unique([no])
+  @@index([status])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([dealerId])
+  @@index([soldById])
+}
+
+model QuoteLine {
+  id        String     @id @default(uuid()) @db.Uuid
+  quoteId   String     @db.Uuid
+  quote     SalesQuote @relation(fields: [quoteId], references: [id], onDelete: Cascade)
+  position  Int
+  productId String     @db.Uuid
+  product   Product    @relation(fields: [productId], references: [id], onDelete: Restrict)
+  qty       Decimal    @db.Decimal(14, 3)
+  price     Decimal    @db.Decimal(14, 2)
+
+  // foreign keys (Postgres does not index them by itself)
+  @@index([quoteId])
+  @@index([productId])
+}
+
+model Invoice {
+  id              String        @id @default(uuid()) @db.Uuid
+  /// Null while a draft; invoicePrefix + Counter('inv') when made final. Never reused.
+  no              String?
+  status          InvoiceStatus @default(draft)
+  date            DateTime      @db.Date
+  dealerId        String        @db.Uuid
+  dealer          Dealer        @relation(fields: [dealerId], references: [id], onDelete: Restrict)
+  soldById        String?       @db.Uuid
+  soldBy          Employee?     @relation(fields: [soldById], references: [id], onDelete: SetNull)
+  terms           DealerTerms
+  discount        Decimal       @default(0) @db.Decimal(14, 2)
+  /// Cash taken with the bill.
+  received        Decimal       @default(0) @db.Decimal(14, 2)
+  method          String        @default("Cash")
+  /// Sum(qty × price) − discount, stored when final so reports need no join.
+  total           Decimal       @default(0) @db.Decimal(14, 2)
+  /// true on every bill made final by this backend: stock leaves on delivery, not on billing.
+  stockOnDelivery Boolean       @default(true)
+  quoteId         String?       @unique @db.Uuid
+  quote           SalesQuote?   @relation(fields: [quoteId], references: [id], onDelete: SetNull)
+  sample          Boolean       @default(false)
+  finalizedAt     DateTime?     @db.Timestamptz(3)
+  createdAt       DateTime      @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime      @updatedAt @db.Timestamptz(3)
+  lines           InvoiceLine[]
+  taxes           InvoiceTax[]
+  deliveries      Delivery[]
+  returns         SalesReturn[]
+  collections     Collection[]
+  parcels         Parcel[]
+  trips           Trip[]
+
+  @@unique([no])
+  @@index([dealerId, date])
+  @@index([status, date])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([soldById])
+}
+
+model InvoiceLine {
+  id        String   @id @default(uuid()) @db.Uuid
+  invoiceId String   @db.Uuid
+  invoice   Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  position  Int
+  productId String   @db.Uuid
+  product   Product  @relation(fields: [productId], references: [id], onDelete: Restrict)
+  qty       Decimal  @db.Decimal(14, 3)
+  price     Decimal  @db.Decimal(14, 2)
+  /// Frozen from the product when the bill is made final, so old bills keep their wording and profit.
+  name      String?
+  unit      String?
+  cost      Decimal? @db.Decimal(14, 2)
+
+  @@index([invoiceId])
+  @@index([productId])
+}
+
+/// Goods handed over against a bill (DL-…), or the rest of a bill closed without going (CL-…, cancelled = true).
+model Delivery {
+  id         String         @id @default(uuid()) @db.Uuid
+  no         String
+  date       DateTime       @db.Date
+  invoiceId  String         @db.Uuid
+  invoice    Invoice        @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+  dealerId   String         @db.Uuid
+  dealer     Dealer         @relation(fields: [dealerId], references: [id], onDelete: Restrict)
+  via        DeliveryVia
+  tripId     String?        @db.Uuid
+  trip       Trip?          @relation(fields: [tripId], references: [id], onDelete: SetNull)
+  parcelId   String?        @db.Uuid
+  parcel     Parcel?        @relation(fields: [parcelId], references: [id], onDelete: SetNull)
+  receivedBy String         @default("")
+  note       String         @default("")
+  cancelled  Boolean        @default(false)
+  /// Only with cancelled: comes off the dealer's due.
+  credit     Decimal?       @db.Decimal(14, 2)
+  sample     Boolean        @default(false)
+  lines      DeliveryLine[]
+  createdAt  DateTime       @default(now()) @db.Timestamptz(3)
+  createdBy  String?        @db.Uuid
+
+  @@unique([no])
+  @@index([invoiceId])
+  @@index([date])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([dealerId])
+  @@index([tripId])
+  @@index([parcelId])
+}
+
+model DeliveryLine {
+  id         String   @id @default(uuid()) @db.Uuid
+  deliveryId String   @db.Uuid
+  delivery   Delivery @relation(fields: [deliveryId], references: [id], onDelete: Cascade)
+  productId  String   @db.Uuid
+  product    Product  @relation(fields: [productId], references: [id], onDelete: Restrict)
+  qty        Decimal  @db.Decimal(14, 3)
+
+  @@index([deliveryId])
+  @@index([productId])
+}
+
+/// Goods a dealer sent back (RT-…).
+model SalesReturn {
+  id        String          @id @default(uuid()) @db.Uuid
+  no        String
+  date      DateTime        @db.Date
+  invoiceId String          @db.Uuid
+  invoice   Invoice         @relation(fields: [invoiceId], references: [id], onDelete: Restrict)
+  dealerId  String          @db.Uuid
+  dealer    Dealer          @relation(fields: [dealerId], references: [id], onDelete: Restrict)
+  condition ReturnCondition
+  /// Taken off the dealer's due. 0 when the goods are replaced instead.
+  credit    Decimal         @default(0) @db.Decimal(14, 2)
+  reason    String
+  note      String          @default("")
+  sample    Boolean         @default(false)
+  lines     ReturnLine[]
+  createdAt DateTime        @default(now()) @db.Timestamptz(3)
+  createdBy String?         @db.Uuid
+
+  @@unique([no])
+  @@index([invoiceId])
+  @@index([dealerId, date])
+}
+
+model ReturnLine {
+  id        String      @id @default(uuid()) @db.Uuid
+  returnId  String      @db.Uuid
+  return    SalesReturn @relation(fields: [returnId], references: [id], onDelete: Cascade)
+  productId String      @db.Uuid
+  product   Product     @relation(fields: [productId], references: [id], onDelete: Restrict)
+  qty       Decimal     @db.Decimal(14, 3)
+  price     Decimal     @db.Decimal(14, 2)
+
+  // foreign keys (Postgres does not index them by itself)
+  @@index([returnId])
+  @@index([productId])
+}
+
+/// Money collected from a dealer. Pays the chosen bill first, then the oldest (see 04 §4.6).
+model Collection {
+  id            String    @id @default(uuid()) @db.Uuid
+  date          DateTime  @db.Date
+  dealerId      String    @db.Uuid
+  dealer        Dealer    @relation(fields: [dealerId], references: [id], onDelete: Restrict)
+  invoiceId     String?   @db.Uuid
+  invoice       Invoice?  @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
+  amount        Decimal   @db.Decimal(14, 2)
+  method        String
+  collectedById String?   @db.Uuid
+  collectedBy   Employee? @relation(fields: [collectedById], references: [id], onDelete: SetNull)
+  /// [{ id, name, type, size }] of StoredFile rows: receipts and slips.
+  attachments   Json?
+  createdAt     DateTime  @default(now()) @db.Timestamptz(3)
+
+  @@index([dealerId, date])
+  @@index([date])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([invoiceId])
+  @@index([collectedById])
+  @@index([attachments(ops: JsonbPathOps)], type: Gin, map: "collection_files")
+}
+
+/**
+ * ======================================================================= messages
+ */
+
+model MessageLog {
+  id                String         @id @default(uuid()) @db.Uuid
+  date              DateTime       @db.Date
+  kind              MessageKind
+  channel           MessageChannel
+  to                String
+  dealerId          String?        @db.Uuid
+  dealer            Dealer?        @relation(fields: [dealerId], references: [id], onDelete: SetNull)
+  /// For people who are not dealers: supplier, staff, or a typed number.
+  name              String?
+  text              String
+  status            MessageStatus
+  error             String?
+  /// Invoice, estimate or collection number it is about.
+  ref               String?
+  test              Boolean        @default(false)
+  providerMessageId String?
+  sentById          String?        @db.Uuid
+  createdAt         DateTime       @default(now()) @db.Timestamptz(3)
+
+  @@index([date])
+  @@index([dealerId])
+  @@index([providerMessageId])
+}
+
+/**
+ * ======================================================================= money and people
+ */
+
+model Expense {
+  id             String             @id @default(uuid()) @db.Uuid
+  date           DateTime           @db.Date
+  /// 'Transport' for transport costs (TRANSPORT_HEAD), or any head the company uses.
+  head           String
+  details        String             @default("")
+  amount         Decimal            @db.Decimal(14, 2)
+  method         String
+  /// TransportLink, flattened. Set only on transport costs.
+  transportKind  TransportCostKind?
+  vehicleId      String?            @db.Uuid
+  vehicle        Vehicle?           @relation(fields: [vehicleId], references: [id], onDelete: SetNull)
+  tripId         String?            @db.Uuid
+  trip           Trip?              @relation(fields: [tripId], references: [id], onDelete: SetNull)
+  transporter    String?
+  factoryOrderId String?            @db.Uuid
+  factoryOrder   FactoryOrder?      @relation(fields: [factoryOrderId], references: [id], onDelete: SetNull)
+  odometer       Int?
+  /// [{ id, name, type, size }] of StoredFile rows: receipts and slips.
+  attachments    Json?
+  createdAt      DateTime           @default(now()) @db.Timestamptz(3)
+
+  @@index([date])
+  @@index([head, date])
+  @@index([vehicleId])
+  @@index([tripId])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([factoryOrderId])
+  @@index([attachments(ops: JsonbPathOps)], type: Gin, map: "expense_files")
+}
+
+model Vehicle {
+  id          String           @id @default(uuid()) @db.Uuid
+  name        String
+  regNo       String           @default("")
+  type        VehicleType
+  capacity    String           @default("")
+  ownership   VehicleOwnership
+  /// For a rented vehicle: who it is rented from and the rent per month.
+  owner       String           @default("")
+  monthlyRent Decimal          @default(0) @db.Decimal(14, 2)
+  driverId    String?          @db.Uuid
+  driver      Employee?        @relation(fields: [driverId], references: [id], onDelete: SetNull)
+  driverName  String           @default("")
+  driverPhone String           @default("")
+  /// SIM in the cab or the GPS tracker.
+  phone       String           @default("")
+  serviceKm   Int?
+  serviceDays Int?
+  note        String           @default("")
+  archived    Boolean          @default(false)
+  legacyId    String?
+  papers      VehiclePaper[]
+  trips       Trip[]
+  expenses    Expense[]
+
+  @@index([archived])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([driverId])
+}
+
+model VehiclePaper {
+  vehicleId String   @db.Uuid
+  vehicle   Vehicle  @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+  key       PaperKey
+  expiresOn DateTime @db.Date
+
+  @@id([vehicleId, key])
+  @@index([expiresOn])
+}
+
+model Trip {
+  id              String        @id @default(uuid()) @db.Uuid
+  /// TR-… from Counter('trip').
+  no              String
+  date            DateTime      @db.Date
+  purpose         TripPurpose
+  status          TripStatus    @default(planned)
+  /// A fleet vehicle (own or rented by the month); null when hired for this trip.
+  vehicleId       String?       @db.Uuid
+  vehicle         Vehicle?      @relation(fields: [vehicleId], references: [id], onDelete: SetNull)
+  /// TripHire, flattened.
+  hireTransporter String?
+  hireVehicleNo   String?
+  hireDriver      String?
+  hirePhone       String?
+  hireFare        Decimal?      @db.Decimal(14, 2)
+  from            String        @default("")
+  to              String        @default("")
+  dealerId        String?       @db.Uuid
+  dealer          Dealer?       @relation(fields: [dealerId], references: [id], onDelete: SetNull)
+  invoiceId       String?       @db.Uuid
+  invoice         Invoice?      @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
+  factoryOrderId  String?       @db.Uuid
+  factoryOrder    FactoryOrder? @relation(fields: [factoryOrderId], references: [id], onDelete: SetNull)
+  shipmentId      String?       @db.Uuid
+  shipment        Shipment?     @relation(fields: [shipmentId], references: [id], onDelete: SetNull)
+  load            String        @default("")
+  kmStart         Int?
+  kmEnd           Int?
+  doneOn          DateTime?     @db.Date
+  receivedBy      String?
+  deliveryNote    String?
+  note            String        @default("")
+  createdAt       DateTime      @default(now()) @db.Timestamptz(3)
+  expenses        Expense[]
+  deliveries      Delivery[]
+
+  @@unique([no])
+  @@index([status, date])
+  @@index([vehicleId, date])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([dealerId])
+  @@index([invoiceId])
+  @@index([factoryOrderId])
+  @@index([shipmentId])
+}
+
+model Advance {
+  id          String   @id @default(uuid()) @db.Uuid
+  date        DateTime @db.Date
+  employeeId  String   @db.Uuid
+  employee    Employee @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  amount      Decimal  @db.Decimal(14, 2)
+  method      String
+  /// [{ id, name, type, size }] of StoredFile rows: receipts and slips.
+  attachments Json?
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([employeeId, date])
+  @@index([attachments(ops: JsonbPathOps)], type: Gin, map: "advance_files")
+}
+
+model Employee {
+  id           String        @id @default(uuid()) @db.Uuid
+  name         String
+  phone        String        @default("")
+  /// Job title shown on screens (not the access role).
+  jobTitle     String        @default("")
+  payType      PayType
+  salary       Decimal       @default(0) @db.Decimal(14, 2)
+  /// Commission percent for sales staff.
+  rate         Decimal       @default(0) @db.Decimal(6, 3)
+  commissionOn CommissionOn  @default(sales)
+  joined       DateTime      @db.Date
+  salesTarget  Decimal?      @db.Decimal(14, 2)
+  kind         StaffKind     @default(staff)
+  department   String        @default("")
+  address      String        @default("")
+  nid          String        @default("")
+  emergency    String        @default("")
+  note         String        @default("")
+  /// Daily pay
+  dailyRate    Decimal?      @db.Decimal(14, 2)
+  /// Contract pay
+  contractAmount Decimal?    @db.Decimal(14, 2)
+  contractStart  DateTime?   @db.Date
+  contractEnd    DateTime?   @db.Date
+  contractWork   String?
+  active       Boolean       @default(true)
+  leftOn       DateTime?     @db.Date
+  /// [{ label, value }]: details only this person has.
+  extra        Json          @default("[]")
+  /// Values of the company's employee custom fields.
+  custom       Json          @default("{}")
+  legacyId     String?
+  history      JobEvent[]
+  workDays     WorkDay[]
+  /// First workplace; later moves are StaffTransfer rows.
+  placeId      String?       @db.Uuid
+  /// Line manager: their reports go to this employee too.
+  managerId    String?       @db.Uuid
+  users        User[]
+  dealers      Dealer[]
+  quotes       SalesQuote[]
+  invoices     Invoice[]
+  collections  Collection[]
+  vehicles     Vehicle[]
+  advances     Advance[]
+  payrollLines PayrollLine[]
+
+  @@index([name])
+}
+
+model PayrollRun {
+  id        String        @id @default(uuid()) @db.Uuid
+  /// 'YYYY-MM'.
+  month     String        @db.Char(7)
+  date      DateTime      @db.Date
+  method    String
+  lines     PayrollLine[]
+  createdAt DateTime      @default(now()) @db.Timestamptz(3)
+
+  @@index([month])
+}
+
+model PayrollLine {
+  id         String      @id @default(uuid()) @db.Uuid
+  runId      String      @db.Uuid
+  run        PayrollRun  @relation(fields: [runId], references: [id], onDelete: Cascade)
+  employeeId String      @db.Uuid
+  employee   Employee    @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  kind       PayrollKind
+  amount     Decimal     @db.Decimal(14, 2)
+
+  // foreign keys (Postgres does not index them by itself)
+  @@index([runId])
+  @@index([employeeId])
+}
+
+/// ---------- fixed assets, investors, transfers ----------
+
+model FixedAsset {
+  id             String              @id @default(uuid()) @db.Uuid
+  /// FA-2026-00001 from Counter('fa').
+  no             String
+  name           String
+  category       String
+  location       String              @default("")
+  vendor         String              @default("")
+  /// Purchase date.
+  date           DateTime            @db.Date
+  cost           Decimal             @db.Decimal(14, 2)
+  salvage        Decimal             @default(0) @db.Decimal(14, 2)
+  method         DepreciationMethod
+  lifeMonths     Int                 @default(0)
+  /// Percent per year, for declining balance.
+  rate           Decimal             @default(0) @db.Decimal(6, 3)
+  /// Payment method when bought with company money (cash out); empty when not.
+  paidFrom       String              @default("")
+  note           String              @default("")
+  status         AssetStatus         @default(active)
+  disposedOn     DateTime?           @db.Date
+  disposalAmount Decimal?            @db.Decimal(14, 2)
+  disposalMethod String?
+  disposalNote   String?
+  createdAt      DateTime            @default(now()) @db.Timestamptz(3)
+  depreciation   AssetDepreciation[]
+
+  @@unique([no])
+  @@index([status])
+}
+
+/// One month's depreciation of one asset. Unique per asset and month.
+model AssetDepreciation {
+  id       String     @id @default(uuid()) @db.Uuid
+  assetId  String     @db.Uuid
+  asset    FixedAsset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  /// 'YYYY-MM'.
+  month    String     @db.Char(7)
+  date     DateTime   @db.Date
+  amount   Decimal    @db.Decimal(14, 2)
+
+  @@unique([assetId, month])
+  @@index([month])
+}
+
+model Investor {
+  id       String         @id @default(uuid()) @db.Uuid
+  name     String
+  phone    String         @default("")
+  address  String         @default("")
+  note     String         @default("")
+  joined   DateTime       @db.Date
+  status   InvestorStatus @default(active)
+  legacyId String?
+  txns     InvestorTxn[]
+
+  @@index([status])
+}
+
+/// Capital = invest + reinvest - withdraw. Profit waiting = share - payout - reinvest.
+model InvestorTxn {
+  id             String              @id @default(uuid()) @db.Uuid
+  investorId     String              @db.Uuid
+  investor       Investor            @relation(fields: [investorId], references: [id], onDelete: Restrict)
+  date           DateTime            @db.Date
+  kind           InvestorTxnKind
+  amount         Decimal             @db.Decimal(14, 2)
+  /// Payment method for invest, withdraw and payout; empty for share and reinvest (no cash moves).
+  method         String              @default("")
+  note           String              @default("")
+  distributionId String?             @db.Uuid
+  distribution   ProfitDistribution? @relation(fields: [distributionId], references: [id], onDelete: Cascade)
+  /// [{ id, name, type, size }] of StoredFile rows: receipts and slips.
+  attachments    Json?
+  createdAt      DateTime            @default(now()) @db.Timestamptz(3)
+
+  @@index([investorId, date])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([distributionId])
+  @@index([attachments(ops: JsonbPathOps)], type: Gin, map: "investor_txn_files")
+}
+
+model ProfitDistribution {
+  id        String        @id @default(uuid()) @db.Uuid
+  /// PD-1 from Counter('pd').
+  no        String
+  date      DateTime      @db.Date
+  amount    Decimal       @db.Decimal(14, 2)
+  period    String
+  note      String        @default("")
+  shares    InvestorTxn[]
+  createdAt DateTime      @default(now()) @db.Timestamptz(3)
+
+  @@unique([no])
+}
+
+/// Money moved between the company's own accounts (cash, bank, bKash). Never changes the total.
+model AccountTransfer {
+  id          String   @id @default(uuid()) @db.Uuid
+  date        DateTime @db.Date
+  from        String
+  to          String
+  amount      Decimal  @db.Decimal(14, 2)
+  note        String   @default("")
+  /// [{ id, name, type, size }] of StoredFile rows: receipts and slips.
+  attachments Json?
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([date])
+  @@index([attachments(ops: JsonbPathOps)], type: Gin, map: "transfer_files")
+}
+
+/// ---------- subscription (owned by the platform, never part of the books) ----------
+/// The app no longer shows a subscription screen and never blocks saving when a trial ends.
+/// These tables stay so the platform owner can keep plan records; nothing enforces them.
+
+/// ---------- tax, VAT, update notes ----------
+
+model TaxRate {
+  id        String       @id @default(uuid()) @db.Uuid
+  name      String
+  kind      TaxKind
+  /// Percent.
+  rate      Decimal      @db.Decimal(7, 3)
+  appliesTo TaxAppliesTo
+  active    Boolean      @default(true)
+  note      String       @default("")
+
+  @@index([active])
+}
+
+/// A tax on one bill, copied from the rate when the bill was made so later rate changes leave it alone.
+model InvoiceTax {
+  id        String  @id @default(uuid()) @db.Uuid
+  invoiceId String  @db.Uuid
+  invoice   Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  rateId    String? @db.Uuid
+  name      String
+  kind      TaxKind
+  rate      Decimal @db.Decimal(7, 3)
+  /// The price already contains this tax.
+  inclusive Boolean
+  /// Worked out when the bill is made final (see 04 §4.15).
+  amount    Decimal @db.Decimal(14, 2)
+
+  @@index([invoiceId])
+}
+
+/// VAT or tax paid to the government.
+model TaxPayment {
+  id          String   @id @default(uuid()) @db.Uuid
+  date        DateTime @db.Date
+  kind        TaxKind
+  /// 'YYYY-MM' the payment is for.
+  period      String   @db.Char(7)
+  amount      Decimal  @db.Decimal(14, 2)
+  method      String
+  /// Challan or receipt number.
+  ref         String   @default("")
+  note        String   @default("")
+  attachments Json?
+  createdAt   DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([period])
+  @@index([attachments(ops: JsonbPathOps)], type: Gin, map: "tax_payment_files")
+}
+
+/// "Why did this change?": kept whenever a VAT/tax rate, a cost, a regular expense amount or the currency changes.
+model ChangeNote {
+  id        String     @id @default(uuid()) @db.Uuid
+  date      DateTime   @db.Date
+  area      ChangeArea
+  subject   String
+  from      String?
+  to        String?
+  note      String
+  by        String
+  effective DateTime?  @db.Date
+  createdAt DateTime   @default(now()) @db.Timestamptz(3)
+
+  @@index([area, date])
+}
+
+/// ---------- account heads and regular expenses ----------
+
+model AccountHead {
+  id       String  @id @default(uuid()) @db.Uuid
+  code     String
+  name     String
+  /// 'expense' | 'income'.
+  group    String
+  note     String  @default("")
+  archived Boolean @default(false)
+
+  @@unique([name])
+}
+
+/// Rent, electricity, a guard's wage: charges build up each period, payments go against it in any number of parts.
+model ExpenseAccount {
+  id        String           @id @default(uuid()) @db.Uuid
+  name      String
+  head      String
+  party     String           @default("")
+  phone     String           @default("")
+  frequency ExpenseFrequency
+  /// Charge per period; 0 for 'variable' (bills entered by hand).
+  amount    Decimal          @default(0) @db.Decimal(14, 2)
+  start     DateTime         @db.Date
+  end       DateTime?        @db.Date
+  note      String           @default("")
+  active    Boolean          @default(true)
+  entries   ExpenseEntry[]
+
+  @@index([active])
+}
+
+model ExpenseEntry {
+  id          String           @id @default(uuid()) @db.Uuid
+  accountId   String           @db.Uuid
+  account     ExpenseAccount   @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  date        DateTime         @db.Date
+  kind        ExpenseEntryKind
+  /// Bills: 'YYYY-MM' (or a date for daily). One bill per period per account (partial unique index).
+  period      String?
+  amount      Decimal          @db.Decimal(14, 2)
+  method      String           @default("")
+  note        String           @default("")
+  attachments Json?
+  createdAt   DateTime         @default(now()) @db.Timestamptz(3)
+
+  @@index([accountId, date])
+  @@index([attachments(ops: JsonbPathOps)], type: Gin, map: "expense_entry_files")
+}
+
+/// ---------- attached documents ----------
+
+/// A money receipt, slip or challan. Bytes go to Cloudinary (private); this row keeps where and what.
+model StoredFile {
+  id         String   @id @db.VarChar(24)
+  name       String
+  type       String
+  size       Int
+  /// Storage key: files/<yyyy>/<mm>/<id> (on Cloudinary under CLOUDINARY_FOLDER).
+  storageKey String
+  /// exin-be: hex SHA-256 of the stored bytes, to spot duplicates and prove a receipt was not changed.
+  sha256     String   @default("")
+  uploadedBy String
+  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([createdAt])
+}
+
+/// exin-be: every barcode scan, so "who counted what, where" can be answered later.
+/// `ref` is the document scanned against: a bill (SB-1042), challan (DL-58), order (FO-12) or purchase id.
+model ScanLog {
+  id        String   @id @default(uuid()) @db.Uuid
+  at        DateTime @default(now()) @db.Timestamptz(3)
+  userId    String?  @db.Uuid
+  mode      ScanMode
+  ref       String   @default("")
+  /// Exactly what the scanner typed.
+  text      String
+  productId String?  @db.Uuid
+  qty       Decimal  @default(0) @db.Decimal(14, 3)
+  carton    Boolean  @default(false)
+  /// true when the scan was accepted; false with `message` saying why not.
+  ok        Boolean
+  message   String   @default("")
+  siteId    String?  @db.Uuid
+
+  @@index([at])
+  @@index([mode, ref])
+}
+
+/**
+ * ======================================================================= courier
+ */
+
+model Parcel {
+  id            String          @id @default(uuid()) @db.Uuid
+  date          DateTime        @db.Date
+  invoiceId     String?         @db.Uuid
+  invoice       Invoice?        @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
+  dealerId      String?         @db.Uuid
+  dealer        Dealer?         @relation(fields: [dealerId], references: [id], onDelete: SetNull)
+  provider      CourierProvider
+  consignmentId String          @default("")
+  trackingCode  String          @default("")
+  trackingUrl   String          @default("")
+  status        String          @default("pending")
+  /// Cash the courier collects from the customer.
+  cod           Decimal         @default(0) @db.Decimal(14, 2)
+  recipientName String
+  phone         String
+  address       String
+  note          String          @default("")
+  weight        Decimal?        @db.Decimal(8, 3)
+  areaName      String?
+  charge        Decimal?        @db.Decimal(14, 2)
+  /// Our reference sent to the courier: invoice number or an order number.
+  reference     String?
+  /// Booked in test mode or sample data: never sent to a real courier, never polled.
+  test          Boolean         @default(false)
+  lastPolledAt  DateTime?       @db.Timestamptz(3)
+  createdAt     DateTime        @default(now()) @db.Timestamptz(3)
+  events        ParcelEvent[]
+  deliveries    Delivery[]
+
+  @@index([date])
+  @@index([status])
+  @@index([provider, consignmentId])
+  // foreign keys (Postgres does not index them by itself)
+  @@index([invoiceId])
+  @@index([dealerId])
+}
+
+model ParcelEvent {
+  id        String   @id @default(uuid()) @db.Uuid
+  parcelId  String   @db.Uuid
+  parcel    Parcel   @relation(fields: [parcelId], references: [id], onDelete: Cascade)
+  date      DateTime @db.Date
+  status    String
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([parcelId])
+}
+
+/**
+ * ======================================================================= infrastructure
+ */
+
+/// Courier or messaging keys for one company, encrypted with AES-256-GCM (see 05 §5.6).
+model IntegrationSecret {
+  id        String          @id @default(uuid()) @db.Uuid
+  kind      IntegrationKind
+  /// 'steadfast' | 'pathao' | 'redx' for courier, 'whatsapp' | 'sms' for messaging.
+  provider  String
+  /// 'v1:' + base64(iv) + ':' + base64(tag) + ':' + base64(ciphertext of the JSON key object).
+  box       String
+  /// Last 4 characters of each secret, and non-secret values (baseUrl, storeId), for the settings screen.
+  hints     Json            @default("{}")
+  updatedAt DateTime        @updatedAt @db.Timestamptz(3)
+  updatedBy String?         @db.Uuid
+
+  @@unique([kind, provider])
+}
+
+model AuditLog {
+  id        BigInt   @id @default(autoincrement())
+  at        DateTime @default(now()) @db.Timestamptz(3)
+  /// 'user' | 'system'.
+  actorType String
+  actorId   String?
+  action    String
+  target    String   @default("")
+  detail    Json     @default("{}")
+  ip        String   @default("")
+  requestId String   @default("")
+
+  @@index([at])
+  @@index([action, at])
+  @@index([actorId, at])
+}
+
+/// Phase 1 only: the whole books as one jsonb document, exactly like today's `books:<id>` key. One row (id = 1).
+model BooksDoc {
+  id        Int      @id @default(1)
+  version   Int
+  db        Json
+  updatedAt DateTime @updatedAt @db.Timestamptz(3)
+}
+
+/// Makes POST /api/commands safe to retry: the same key returns the first answer.
+model IdempotencyKey {
+  key       String   @id
+  command   String
+  status    Int
+  response  Json
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([createdAt])
+}
+
+/// A warehouse or godown. One is the main one (partial unique index in prisma/sql/01).
+model WarehouseSite {
+  id       String  @id @default(uuid()) @db.Uuid
+  name     String
+  address  String  @default("")
+  area     String  @default("")
+  city     String  @default("")
+  manager  String  @default("")
+  phone    String  @default("")
+  /// Free text as people say it: "8,000 cartons", "12,000 sq ft".
+  capacity String  @default("")
+  note     String  @default("")
+  main     Boolean @default(false)
+  /// Short code set by an admin, e.g. TNG-01: 2–12 letters, digits or dashes, stored upper-case.
+  code     String?
+  legacyId String?
+
+  @@unique([code])
+}
+
+/// A line in a person's job history. Pay, job and department changes are written by the service when the employee is saved.
+model JobEvent {
+  id         String       @id @default(uuid()) @db.Uuid
+  employeeId String       @db.Uuid
+  employee   Employee     @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  date       DateTime     @db.Date
+  kind       JobEventKind
+  text       String
+
+  @@index([employeeId, date])
+}
+
+/// The daily register: one row per person per day.
+model WorkDay {
+  id         String    @id @default(uuid()) @db.Uuid
+  employeeId String    @db.Uuid
+  employee   Employee  @relation(fields: [employeeId], references: [id], onDelete: Restrict)
+  date       DateTime  @db.Date
+  status     DayStatus
+  hours      Decimal?  @db.Decimal(5, 2)
+  work       String    @default("")
+  output     Decimal?  @db.Decimal(14, 2)
+  note       String?
+  /// exin-be: set when the day comes from approved leave.
+  leaveId    String?   @db.Uuid
+  /// Check-in / check-out, local "HH:MM", stamped by the server's clock (never the phone's).
+  inAt       String?   @db.VarChar(5)
+  outAt      String?   @db.VarChar(5)
+  /// self = the person checked in; office = the register.
+  source     String?   @db.VarChar(10)
+  lat        Float?
+  lng        Float?
+  /// Metres from the workplace when both are known.
+  distance   Int?
+  editedBy   String?
+  editedAt   DateTime? @db.Timestamptz(3)
+
+  @@unique([employeeId, date])
+  @@index([date])
+}
+
+/// Goods moved between two of our warehouses.
+model StockTransfer {
+  id       String   @id @default(uuid()) @db.Uuid
+  number   String
+  date     DateTime @db.Date
+  fromId   String   @db.Uuid
+  toId     String   @db.Uuid
+  note     String   @default("")
+  by       String   @default("")
+  /// [{ productId, qty }]
+  lines    Json
+
+  @@unique([number])
+  @@index([date])
+}
+
+enum LeaveKind {
+  casual
+  sick
+  annual
+  unpaid
+  other
+}
+
+enum LeaveStatus {
+  pending
+  approved
+  declined
+  cancelled
+}
+
+/// Leave an employee asks for; the admin approves or declines it.
+model LeaveRequest {
+  id         String      @id @default(uuid()) @db.Uuid
+  number     String
+  employeeId String      @db.Uuid
+  kind       LeaveKind
+  fromDate   DateTime    @db.Date
+  toDate     DateTime    @db.Date
+  half       Boolean     @default(false)
+  reason     String
+  status     LeaveStatus @default(pending)
+  askedAt    DateTime    @db.Timestamptz(3)
+  askedBy    String
+  decidedBy  String?
+  decidedAt  DateTime?   @db.Timestamptz(3)
+  answer     String?
+
+  @@unique([number])
+  @@index([status])
+  @@index([employeeId, fromDate])
+}
+
+enum PlaceKind {
+  office
+  warehouse
+  factory
+  region
+  branch
+  other
+}
+
+/// Where people work. A person's posting on a day is their latest transfer on or before it.
+model WorkPlace {
+  id       String    @id @default(uuid()) @db.Uuid
+  name     String
+  kind     PlaceKind
+  region   String    @default("")
+  area     String    @default("")
+  address  String    @default("")
+  headId   String?   @db.Uuid
+  headName String?
+  phone    String    @default("")
+  hours    String    @default("")
+  note     String    @default("")
+  siteId   String?   @db.Uuid
+  archived Boolean   @default(false)
+  /// exin-be: check-in geofence and hours (late = after startTime + graceMin).
+  lat       Float?
+  lng       Float?
+  radius    Int?
+  startTime String?   @db.VarChar(5)
+  graceMin  Int?
+
+  @@unique([name])
+}
+
+/// An order moving someone to another workplace from a date.
+model StaffTransfer {
+  id         String    @id @default(uuid()) @db.Uuid
+  number     String
+  employeeId String    @db.Uuid
+  fromId     String?   @db.Uuid
+  toId       String    @db.Uuid
+  date       DateTime  @db.Date
+  orderNo    String    @default("")
+  reason     String
+  newRole    String?
+  allowance  Decimal?  @db.Decimal(14, 2)
+  note       String    @default("")
+  by         String
+  at         DateTime  @db.Timestamptz(3)
+  cancelled  Boolean   @default(false)
+
+  @@unique([number])
+  @@index([employeeId, date])
+  @@index([toId, date])
+}
+
+enum ReportKind {
+  daily
+  weekly
+  monthly
+  incident
+  other
+}
+
+enum ReportStatus {
+  submitted
+  reviewed
+  approved
+  changes
+  withdrawn
+}
+
+/// A written report from an employee to their manager and the office.
+model WorkReport {
+  id          String       @id @default(uuid()) @db.Uuid
+  number      String
+  employeeId  String       @db.Uuid
+  kind        ReportKind
+  fromDate    DateTime     @db.Date
+  toDate      DateTime     @db.Date
+  title       String
+  body        String
+  /// [{ id, name, type, size }] of StoredFile rows.
+  attachments Json         @default("[]")
+  status      ReportStatus @default(submitted)
+  submittedAt DateTime     @db.Timestamptz(3)
+  version     Int          @default(1)
+  reviewedBy  String?
+  reviewedAt  DateTime?    @db.Timestamptz(3)
+  replies     ReportReply[]
+
+  @@unique([number])
+  @@index([status])
+  @@index([employeeId, submittedAt])
+}
+
+model ReportReply {
+  id          String        @id @default(uuid()) @db.Uuid
+  reportId    String        @db.Uuid
+  report      WorkReport    @relation(fields: [reportId], references: [id], onDelete: Cascade)
+  at          DateTime      @db.Timestamptz(3)
+  by          String
+  byEmployee  String?       @db.Uuid
+  text        String        @default("")
+  attachments Json?
+  status      ReportStatus?
+
+  // foreign keys (Postgres does not index them by itself)
+  @@index([reportId])
+}
+
+/// ---------- Enterprise enquiries (platform level, not part of any company's books) ----------
+
+/// exin-be: the email outbox. A change that should send an email writes a row here IN ITS OWN
+/// transaction (so a rolled-back change sends nothing); the sender in src/modules/email delivers it,
+/// retrying with backoff. `data` holds what the template needs – never passwords or tokens.
+model EmailMessage {
+  id                String      @id @default(uuid()) @db.Uuid
+  to                String
+  toName            String      @default("")
+  /// Template key, e.g. 'account.created' (src/modules/email/domain/email-templates.ts).
+  template          String
+  data              Json        @default("{}")
+  /// Filled when the email is rendered, so the log shows it.
+  subject           String      @default("")
+  status            EmailStatus @default(queued)
+  attempts          Int         @default(0)
+  nextAttemptAt     DateTime    @default(now()) @db.Timestamptz(3)
+  /// While a sender holds it. A crashed sender's claim expires and another one picks it up.
+  lockedUntil       DateTime?   @db.Timestamptz(3)
+  lastError         String?
+  providerMessageId String?
+  sentAt            DateTime?   @db.Timestamptz(3)
+  /// Who caused it (user id), or null for the system.
+  createdBy         String?     @db.Uuid
+  createdAt         DateTime    @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime    @updatedAt @db.Timestamptz(3)
+
+  @@index([status, nextAttemptAt])
+  @@index([createdAt])
+  @@index([to, createdAt])
+}
