@@ -299,13 +299,46 @@ In edit forms, send `""` or `null` to **clear** an optional field (`email`, `pho
 Every error from the server has the same body:
 
 ```json
-{ "error": "Only 30 pcs of Soap is left on SB-1042", "requestId": "3f1c…" }
+{ "error": "Only 30 pcs of Soap is left on SB-1042", "code": "BAD_REQUEST", "requestId": "3f1c…", "retryable": false }
 ```
 
 - `error` is written for people. **Show it as it is.**
+- `code` is the stable reason for code to check (`isCode(err, 'DUPLICATE')`). Never match on the message text.
 - `requestId` finds the exact line in the server logs; show it in a "details" area for support.
-- Validation errors add `issues`:
-  `{ "error": "email: Enter a valid email", "issues": [{ "path": "email", "message": "Enter a valid email" }] }`
+  Every answer carries it, even "not valid JSON".
+- `retryable: true` means sending the **same** request again (same `Idempotency-Key`) is safe and may
+  work. The app does this by itself (below).
+- Validation errors add `field` and `issues`:
+  `{ "error": "email: Enter a valid email", "code": "VALIDATION_FAILED", "field": "email", "issues": [{ "path": "email", "message": "Enter a valid email" }] }`
+- Duplicates add `fields` (`["email"]`); a broken database rule adds `constraint`.
+
+| `code` | Status | Meaning | Retryable |
+|---|---|---|---|
+| `VALIDATION_FAILED` | 400 | A field is missing or wrong (`issues`) | no |
+| `INVALID_JSON` | 400 | The body is not JSON | no |
+| `BAD_REQUEST` | 400 | A business rule refused it | no |
+| `UNAUTHENTICATED` | 401 | Signed out | no |
+| `FORBIDDEN` | 403 | The role may not do this | no |
+| `NOT_FOUND` | 404 | No such record | no |
+| `ROUTE_NOT_FOUND` | 404 | No such API route: the app and server versions differ | no |
+| `CONFLICT` | 409 | Clashes with the current data | no |
+| `DUPLICATE` | 409 | A unique value is taken (`fields`) | no |
+| `CONCURRENT_UPDATE` | 409 | Saved by someone else at the same moment | **yes** |
+| `IN_PROGRESS` | 409 | The same change is still being saved | **yes** |
+| `IDEMPOTENCY_MISMATCH` | 422 | The key was used for a different body | no |
+| `PAYLOAD_TOO_LARGE` / `UNSUPPORTED_MEDIA_TYPE` | 413 / 415 | Too big / wrong type | no |
+| `RATE_LIMITED` | 429 | Too many requests; wait `Retry-After` | **yes** |
+| `INTERNAL` | 500 | Server bug; quote `requestId` | no |
+| `PROVIDER_FAILED` | 502 | File store, mail, courier or SMS provider failed | no |
+| `DB_UNAVAILABLE` / `UNAVAILABLE` | 503 | Database down or busy; `Retry-After` given | **yes** |
+| `TX_TIMEOUT` | 503 | Saving took too long and was rolled back. Nothing was saved | **yes** |
+| `TIMEOUT` | 504 | Still running; it may finish. Retry with the same key to get the result | **yes** |
+
+**Retries in the app** (`baseQuery.ts`): reads are retried on transient failures. A write is sent
+again (at most twice, with backoff) only when signed in, and only when its outcome is unknown
+(timeout, connection lost) or the answer says `retryable`. It always reuses the same
+`Idempotency-Key`, so the server returns the first answer and nothing is saved twice. Sign-in and
+password-code routes are never repeated.
 
 In the app every hook error is an `ApiQueryError`:
 
@@ -314,6 +347,8 @@ interface ApiQueryError {
   status: number          // HTTP status; 0 = no connection or timeout
   message: string         // show this
   requestId?: string
+  code?: string           // the server's stable reason, e.g. 'DUPLICATE'
+  retryable?: boolean
   issues?: { path: string; message: string }[]
   kind: 'http' | 'network' | 'timeout' | 'parse'
 }
@@ -328,7 +363,7 @@ const errors = fieldErrors(error)                 // { email: 'Enter a valid ema
 
 | Status | Meaning | Do |
 |---|---|---|
-| 0 | Offline or timed out | "Check your connection" + retry button (reads already retried twice) |
+| 0 | Offline or timed out | "Check your connection" + retry button (already retried where safe) |
 | 400 | Refused by a rule or bad input | Show `message`; put `issues` next to fields |
 | 401 | Session ended | Nothing – the app signs out by itself |
 | 403 | Not allowed | Show `message` ("Your role is view-only here.") |
@@ -337,7 +372,8 @@ const errors = fieldErrors(error)                 // { email: 'Enter a valid ema
 | 413 / 415 | File too big / wrong type | Show `message` |
 | 429 | Too many requests or too many wrong passwords | Show `message`; wait |
 | 500 | Server bug | "Something went wrong" + `requestId` |
-| 503 | Database waking up or unreachable | Retry shortly (reads retry by themselves) |
+| 503 | Database waking up or unreachable, or saving timed out (`TX_TIMEOUT`, nothing saved) | Retry shortly (the app retries by itself) |
+| 504 | Took too long; may still finish | Retry: the same key returns the result |
 
 Use `.unwrap()` when the next step depends on success, such as closing a dialog:
 

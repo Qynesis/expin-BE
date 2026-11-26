@@ -61,9 +61,10 @@ export class CloudinaryFileStore extends FileStore {
   }
 
   async read(key: string): Promise<Buffer> {
+    const url = this.downloadUrl(key, 60, false); // an unsafe key is a bug, not a provider failure
     let res: Response;
     try {
-      res = await fetch(this.downloadUrl(key, 60, false), { signal: AbortSignal.timeout(30_000) });
+      res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
     } catch (err) {
       throw storageFailed('read', err); // network down or the 30 s timeout
     }

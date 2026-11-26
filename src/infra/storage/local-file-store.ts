@@ -30,8 +30,9 @@ export class LocalFileStore extends FileStore {
   }
 
   async read(key: string): Promise<Buffer> {
+    const p = this.path(key); // an unsafe key is a bug: it stays a 500, never a "try again"
     try {
-      return await readFile(this.path(key));
+      return await readFile(p);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ENOENT') throw fileMissing();
       throw storageFailed('read', err);

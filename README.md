@@ -21,7 +21,7 @@ src/
   core/                  runs for every request – you rarely touch it
     bootstrap/           cluster (workers, restarts), port fallback, helmet/CORS/body limits
     config/env.ts        every setting, checked at startup
-    filters/             the ONE place errors become { error, requestId }
+    filters/             the ONE place errors become { error, code, requestId, retryable }
     interceptors/        timeout; response shape (Decimal → number, DATE → 'YYYY-MM-DD')
     logger/              pino: console + rotating files in logs/
   infra/                 talking to the outside world
@@ -130,7 +130,9 @@ New area: copy the `expenses/` folder shape, then add its module to `app.module.
 
 Every change accepts an `Idempotency-Key` header: a retried request gets the first answer back instead of running twice (24 hours, per signed-in person).
 
-Errors are always `{ "error": "Message for people", "requestId": "…" }`.
+Errors are always `{ "error": "Message for people", "code": "DUPLICATE", "requestId": "…", "retryable": false }`.
+`code` is stable (see `src/common/errors/error-codes.ts` and the integration guide §6); `retryable: true`
+means the same request with the same `Idempotency-Key` may be sent again safely.
 
 ## Setup
 
