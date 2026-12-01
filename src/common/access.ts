@@ -8,6 +8,32 @@ import { canReceive, canSee, isAdmin, levelFor, type PageId } from '../modules/r
 
 export type Level = 'view' | 'edit';
 
+/**
+ * Rights over records that are already saved and posted (payments, expenses, returns, stock
+ * adjustments, final bills …): correcting or removing them. The Superadmin always has both; an admin
+ * only when the Superadmin gave the grant (PUT /admins/:id/grants); nobody else ever.
+ */
+export const GRANTS = ['records.edit', 'records.delete'] as const;
+export type Grant = (typeof GRANTS)[number];
+
+const isSuper = (who: AuthUser): boolean => who.roleKey === 'superadmin';
+
+export function mayCorrect(who: AuthUser, grant: Grant): boolean {
+  if (isSuper(who)) return true;
+  return isAdmin(roleOf(who)) && (who.grants ?? []).includes(grant);
+}
+
+/** 403 unless the Superadmin, or an admin holding `grant`. */
+export function requireCorrection(who: AuthUser, grant: Grant): void {
+  if (mayCorrect(who, grant)) return;
+  const what = grant === 'records.edit' ? 'change' : 'remove';
+  throw DomainError.forbidden(
+    isAdmin(roleOf(who))
+      ? `Only the Superadmin can ${what} a saved record, unless they allow you to. Ask the Superadmin.`
+      : `Only the Superadmin, or an admin they allow, can ${what} a saved record.`,
+  );
+}
+
 const RANK = { none: 0, view: 1, edit: 2 } as const;
 
 /** Highest level the person has on any of `pages`. */

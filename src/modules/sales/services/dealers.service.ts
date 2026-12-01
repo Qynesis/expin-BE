@@ -173,8 +173,12 @@ export class DealersService {
     requireLevel(who, ['dealers', 'cashbook', 'reports', 'sell'], 'view');
     const owing = await this.prisma.$queryRaw<{ id: string; due: Prisma.Decimal }[]>`
       SELECT t.id, t.due FROM (${DUE_SQL(null)}) t JOIN "Dealer" dl ON dl.id = t.id WHERE t.due > 0 AND NOT dl.sample ORDER BY t.due DESC`;
-    const dealers = new Map((await this.prisma.dealer.findMany({ where: { id: { in: owing.map((o) => o.id) } }, select: { id: true, name: true, phone: true, area: true, creditLimit: true } })).map((x) => [x.id, x]));
-    const ledgers = await this.ledgers(this.prisma, owing.map((o) => o.id));
+    const ids = owing.map((o) => o.id);
+    const [list, ledgers] = await Promise.all([
+      this.prisma.dealer.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, phone: true, area: true, creditLimit: true } }),
+      this.ledgers(this.prisma, ids),
+    ]);
+    const dealers = new Map(list.map((x) => [x.id, x]));
     const rows = owing.map((o) => {
       const l = ledgers.get(o.id)!;
       return { dealer: dealers.get(o.id), due: l.due, days: l.days, overdue: l.overdue, statusText: l.statusText, openBills: l.open.length, lastPayment: l.lastPayment };

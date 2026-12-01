@@ -47,6 +47,29 @@ export function localNow(tz: number, now = new Date()) {
   return { date: local.toISOString().slice(0, 10), time: local.toISOString().slice(11, 16) };
 }
 
+
+/**
+ * The office register for one day in ONE statement (was one upsert per person: 100 staff = 100
+ * round trips). Sets exactly what the register owns; a person's own check-in times, location and
+ * leave link are kept.
+ */
+async function upsertDays(
+  tx: Tx,
+  date: Date,
+  by: string,
+  rows: readonly { employeeId: string; status: string; work: string; note: string | null; output: string | null; hours: string | null; source: string }[],
+): Promise<void> {
+  if (rows.length === 0) return;
+  const col = <K extends keyof (typeof rows)[number]>(k: K) => rows.map((r) => r[k]);
+  await tx.$executeRaw`
+    INSERT INTO "WorkDay" (id, "employeeId", date, status, work, note, output, hours, source, "editedBy", "editedAt")
+    SELECT gen_random_uuid(), x.e, ${date}::date, x.s::"DayStatus", x.w, x.n, x.o, x.h, x.src, ${by}, now()
+    FROM unnest(${col('employeeId')}::uuid[], ${col('status')}::text[], ${col('work')}::text[], ${col('note')}::text[],
+                ${col('output')}::numeric[], ${col('hours')}::numeric[], ${col('source')}::text[]) AS x(e, s, w, n, o, h, src)
+    ON CONFLICT ("employeeId", date) DO UPDATE SET
+      status = EXCLUDED.status, work = EXCLUDED.work, note = EXCLUDED.note, output = EXCLUDED.output, hours = EXCLUDED.hours,
+      source = EXCLUDED.source, "editedBy" = EXCLUDED."editedBy", "editedAt" = EXCLUDED."editedAt"`;
+}
 @Injectable()
 export class PresenceService {
   constructor(
@@ -103,15 +126,17 @@ export class PresenceService {
       const ids = dto.rows.map((r) => r.employeeId);
       if ((await tx.employee.count({ where: { id: { in: [...new Set(ids)] } } })) !== new Set(ids).size) throw DomainError.badRequest('One of the people does not exist.');
       const before = new Map((await tx.workDay.findMany({ where: { date, employeeId: { in: ids } } })).map((x) => [x.employeeId, x]));
-      for (const r of dto.rows) {
+      // the same person twice in one register: the last row wins, as it always did
+      const rows = [...new Map(dto.rows.map((r) => [r.employeeId, r])).values()].map((r) => {
         const was = before.get(r.employeeId);
-        const data = {
-          status: r.status, work: r.work, output: r.output == null ? null : d(r.output), note: r.note ?? null,
-          hours: r.hours != null ? d(r.hours) : hoursOf(was?.inAt, was?.outAt) != null ? d(hoursOf(was?.inAt, was?.outAt)!) : null,
-          source: was?.source === 'self' ? 'self' : 'office', editedBy: who.name, editedAt: new Date(),
+        const h = r.hours ?? hoursOf(was?.inAt, was?.outAt);
+        return {
+          employeeId: r.employeeId, status: r.status, work: r.work, note: r.note ?? null,
+          output: r.output == null ? null : d(r.output).toFixed(2), hours: h == null ? null : d(h).toFixed(2),
+          source: was?.source === 'self' ? 'self' : 'office',
         };
-        await tx.workDay.upsert({ where: { employeeId_date: { employeeId: r.employeeId, date } }, create: { employeeId: r.employeeId, date, ...data }, update: data });
-      }
+      });
+      await upsertDays(tx, date, who.name, rows);
       await this.done(tx, who, 'attendance.register', `attendance:${dto.date}`);
       return { ok: true as const, saved: dto.rows.length };
     });
@@ -248,11 +273,16 @@ export class PresenceService {
       if (r.employeeId === who.employeeId) throw DomainError.forbidden('You cannot answer your own leave request.');
       await tx.leaveRequest.update({ where: { id }, data: { status: dto.approve ? 'approved' : 'declined', decidedBy: who.name, decidedAt: new Date(), answer: dto.answer || null } });
       if (dto.approve) {
-        for (const day of datesBetween(fromDbDate(r.fromDate), fromDbDate(r.toDate))) {
-          const date = toDbDate(day);
-          const data = { status: r.half ? ('half' as const) : ('leave' as const), work: '', note: `${LEAVE_LABEL[r.kind]} · ${r.number}`, leaveId: r.id, source: 'office', editedBy: who.name, editedAt: new Date() };
-          await tx.workDay.upsert({ where: { employeeId_date: { employeeId: r.employeeId, date } }, create: { employeeId: r.employeeId, date, ...data }, update: data });
-        }
+        // every day of the leave in one statement (a 14-day leave was 14 round trips)
+        const days = datesBetween(fromDbDate(r.fromDate), fromDbDate(r.toDate)).map((day) => toDbDate(day));
+        const status = r.half ? 'half' : 'leave';
+        await tx.$executeRaw`
+          INSERT INTO "WorkDay" (id, "employeeId", date, status, work, note, "leaveId", source, "editedBy", "editedAt")
+          SELECT gen_random_uuid(), ${r.employeeId}::uuid, x.day, ${status}::"DayStatus", '', ${`${LEAVE_LABEL[r.kind]} · ${r.number}`}, ${r.id}::uuid, 'office', ${who.name}, now()
+          FROM unnest(${days}::date[]) AS x(day)
+          ON CONFLICT ("employeeId", date) DO UPDATE SET
+            status = EXCLUDED.status, work = EXCLUDED.work, note = EXCLUDED.note, "leaveId" = EXCLUDED."leaveId",
+            source = EXCLUDED.source, "editedBy" = EXCLUDED."editedBy", "editedAt" = EXCLUDED."editedAt"`;
       }
       await this.done(tx, who, dto.approve ? 'leave.approved' : 'leave.declined', `leave:${id}`);
       return tx.leaveRequest.findUnique({ where: { id } });

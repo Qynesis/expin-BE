@@ -2,6 +2,7 @@ import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { DomainError } from '../../../common/errors/domain.error.js';
 import { AuditService } from '../../../infra/audit/audit.service.js';
+import { bumpBooksVersion } from '../../../infra/prisma/counters.js';
 import { PrismaService, type Tx } from '../../../infra/prisma/prisma.service.js';
 import { roleOf, type AuthUser } from '../../auth/types/auth-context.js';
 import { levelFor, type PageId } from '../../roles/domain/permissions.js';
@@ -93,6 +94,7 @@ export class AttachmentsService {
       if (!row) throw DomainError.notFound('That payment');
       const next = await edit(parseAttachments(row.attachments), tx);
       await delegate(tx, model).update({ where: { id: dto.id }, data: { attachments: next as unknown as Prisma.InputJsonValue } });
+      await bumpBooksVersion(tx);
       await this.audit.inTx(tx, who, { action, target: `${dto.target}:${dto.id}`, detail: { file: dto.file } });
       return { attachments: next };
     });

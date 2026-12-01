@@ -7,6 +7,7 @@ import { skipTake, toPage } from '../../../common/pagination.js';
 import { AuditService } from '../../../infra/audit/audit.service.js';
 import { bumpBooksVersion, lockProducts } from '../../../infra/prisma/counters.js';
 import { PrismaService, type Tx } from '../../../infra/prisma/prisma.service.js';
+import { moveStock } from '../../../infra/prisma/stock.js';
 import { roleOf, type AuthUser } from '../../auth/types/auth-context.js';
 import { scanKey } from '../../barcode/domain/barcode.js';
 import { canSee, levelFor, type PageId } from '../../roles/domain/permissions.js';
@@ -34,10 +35,33 @@ export class ProductsService {
   }
 
   /** Buying prices are removed for roles without "see costs" (docs 04 §4.20) – not only hidden in the UI. */
-  private shape(who: AuthUser, p: Product) {
-    const { cost, legacyId: _legacy, ...rest } = p;
-    return canSee(roleOf(who), 'cost') ? { ...rest, cost } : rest;
+  private shape(who: AuthUser, p: Product & { recipe?: { materialId: string; qty: Prisma.Decimal }[]; suppliers?: { supplierId: string }[] }) {
+    const { cost, legacyId: _legacy, recipe, suppliers, ...rest } = p;
+    const extra = {
+      ...(recipe ? { recipe: recipe.map((r) => ({ productId: r.materialId, qty: r.qty })) } : {}),
+      ...(suppliers ? { supplierIds: suppliers.map((x) => x.supplierId) } : {}),
+    };
+    return canSee(roleOf(who), 'cost') ? { ...rest, ...extra, cost } : { ...rest, ...extra };
   }
+
+  /** Replace the recipe and/or usual suppliers when given (undefined leaves them as they are). */
+  private async saveLinks(tx: Tx, productId: string, dto: { recipe?: { productId: string; qty: number }[]; supplierIds?: string[] }) {
+    if (dto.recipe) {
+      if (dto.recipe.some((r) => r.productId === productId)) throw DomainError.badRequest('A product cannot be a material of itself.');
+      const ids = dto.recipe.map((r) => r.productId);
+      if (ids.length && (await tx.product.count({ where: { id: { in: ids } } })) !== ids.length) throw DomainError.badRequest('One of the materials does not exist.');
+      await tx.recipeLine.deleteMany({ where: { productId } });
+      if (ids.length) await tx.recipeLine.createMany({ data: dto.recipe.map((r) => ({ productId, materialId: r.productId, qty: round3(r.qty) })) });
+    }
+    if (dto.supplierIds) {
+      const ids = [...new Set(dto.supplierIds)];
+      if (ids.length && (await tx.supplier.count({ where: { id: { in: ids } } })) !== ids.length) throw DomainError.badRequest('One of the suppliers does not exist.');
+      await tx.productSupplier.deleteMany({ where: { productId } });
+      if (ids.length) await tx.productSupplier.createMany({ data: ids.map((supplierId) => ({ productId, supplierId })) });
+    }
+  }
+
+  private links = { recipe: { select: { materialId: true, qty: true } }, suppliers: { select: { supplierId: true } } } as const;
 
   /** A barcode or code belongs to one product only (also enforced by unique indexes). */
   private async assertCodesFree(tx: Tx, codes: { code?: string; barcode?: string | null }, exceptId?: string) {
@@ -82,7 +106,7 @@ export class ProductsService {
   }
 
   async get(who: AuthUser, id: string) {
-    const p = await this.prisma.product.findUnique({ where: { id } });
+    const p = await this.prisma.product.findUnique({ where: { id }, include: this.links });
     if (!p) throw DomainError.notFound('That product');
     this.assertLevel(who, p.kind, 'view');
     return this.shape(who, p);
@@ -101,9 +125,14 @@ export class ProductsService {
           custom: dto.custom as Prisma.InputJsonValue,
         },
       });
+      await this.saveLinks(tx, p.id, dto);
+      if (dto.openingStock && dto.openingStock > 0) {
+        // goods already on the shelf: an opening move keeps SUM(StockMove) = stock (docs 04 §4.2)
+        await moveStock(tx, { productId: p.id, qty: dto.openingStock, kind: 'opening', date: toDbDate(todayISO()), refType: 'Product', refId: p.id, refNo: 'Opening stock', unitCost: dto.cost ?? 0, by: who.userId });
+      }
       await bumpBooksVersion(tx);
       await this.audit.inTx(tx, who, { action: 'product.created', target: `product:${p.id}` });
-      return this.shape(who, p);
+      return this.shape(who, await tx.product.findUniqueOrThrow({ where: { id: p.id }, include: this.links }));
     });
   }
 
@@ -128,7 +157,9 @@ export class ProductsService {
       if (dto.perCarton !== undefined) data.perCarton = dto.perCarton == null ? null : d(dto.perCarton);
       if (dto.custom !== undefined) data.custom = dto.custom as Prisma.InputJsonValue;
 
-      const p = await tx.product.update({ where: { id }, data });
+      if (dto.recipe?.length && (dto.kind ?? cur.kind) === 'raw') throw DomainError.badRequest('A raw material has no recipe.');
+      const p = await tx.product.update({ where: { id }, data, include: this.links });
+      await this.saveLinks(tx, id, dto);
       if (dto.cost !== undefined && !d(dto.cost).equals(cur.cost)) {
         // docs 04 §4.15: a cost change always leaves an update note
         await tx.changeNote.create({
@@ -136,8 +167,8 @@ export class ProductsService {
         });
       }
       await bumpBooksVersion(tx);
-      await this.audit.inTx(tx, who, { action: 'product.updated', target: `product:${id}`, detail: { fields: Object.keys(data) } });
-      return this.shape(who, p);
+      await this.audit.inTx(tx, who, { action: 'product.updated', target: `product:${id}`, detail: { fields: [...Object.keys(data), ...(dto.recipe ? ['recipe'] : []), ...(dto.supplierIds ? ['supplierIds'] : [])] } });
+      return this.shape(who, dto.recipe || dto.supplierIds ? await tx.product.findUniqueOrThrow({ where: { id }, include: this.links }) : p);
     });
   }
 
@@ -151,6 +182,30 @@ export class ProductsService {
       await bumpBooksVersion(tx);
       await this.audit.inTx(tx, who, { action: archived ? 'product.archived' : 'product.restored', target: `product:${id}` });
       return this.shape(who, p);
+    });
+  }
+
+  /**
+   * Delete a product that was never used: no stock moves, bills, purchases, orders or shipments.
+   * Anything with a history is kept for the records – archive it instead.
+   */
+  remove(who: AuthUser, id: string) {
+    return this.prisma.tx(async (tx) => {
+      const cur = await tx.product.findUnique({ where: { id }, select: { kind: true, name: true } });
+      if (!cur) throw DomainError.notFound('That product');
+      this.assertLevel(who, cur.kind, 'edit');
+      try {
+        await tx.product.delete({ where: { id } });
+      } catch (e) {
+        // a foreign key from any record that uses it (P2003), or a required relation (P2014)
+        if (e instanceof Prisma.PrismaClientKnownRequestError && (e.code === 'P2003' || e.code === 'P2014')) {
+          throw DomainError.badRequest(`${cur.name} is used in records, so it is kept. Archive it instead.`);
+        }
+        throw e;
+      }
+      await bumpBooksVersion(tx);
+      await this.audit.inTx(tx, who, { action: 'product.removed', target: `product:${id}`, detail: { name: cur.name } });
+      return { ok: true as const };
     });
   }
 
@@ -172,7 +227,7 @@ export class ProductsService {
       const updated = await tx.product.update({ where: { id: p.id }, data: { stock: { increment: q } } });
       await bumpBooksVersion(tx);
       await this.audit.inTx(tx, who, { action: 'stock.adjusted', target: `product:${p.id}`, detail: { qty: q.toString(), reason: dto.reason } });
-      return { productId: p.id, stock: updated.stock, warning: updated.stock.isNegative() ? `${p.name} is now below zero.` : null };
+      return { id: adj.id, productId: p.id, stock: updated.stock, warning: updated.stock.isNegative() ? `${p.name} is now below zero.` : null };
     });
   }
 
@@ -187,5 +242,29 @@ export class ProductsService {
       this.prisma.stockMove.count({ where: { productId: id } }),
     ]);
     return toPage(rows.map(({ unitCost, ...m }) => (showCost ? { ...m, unitCost } : m)), total, q);
+  }
+
+  /**
+   * The stock check (docs 04 §4.2, 07 §7.7): every product's stock must equal the sum of its stock
+   * ledger. Any row here means a change moved one without the other – investigate before it grows.
+   * One query; cheap enough to run on demand or from a daily job.
+   */
+  async stockCheck(who: AuthUser) {
+    const role = roleOf(who);
+    if (!(['products', 'raw-materials', 'warehouse'] as PageId[]).some((pg) => levelFor(role, who.employeeId, pg) !== 'none')) {
+      throw DomainError.forbidden('You do not have access to this screen.');
+    }
+    const rows = await this.prisma.$queryRaw<{ id: string; name: string; code: string; unit: string; stock: Prisma.Decimal; ledger: Prisma.Decimal; moves: bigint }[]>`
+      SELECT p.id, p.name, p.code, p.unit, p.stock, COALESCE(m.total, 0) AS ledger, COALESCE(m.n, 0) AS moves
+      FROM "Product" p
+      LEFT JOIN (SELECT "productId", SUM(qty) AS total, COUNT(*) AS n FROM "StockMove" GROUP BY "productId") m ON m."productId" = p.id
+      WHERE p.stock <> COALESCE(m.total, 0)
+      ORDER BY abs(p.stock - COALESCE(m.total, 0)) DESC`;
+    const [{ n }] = await this.prisma.$queryRaw<{ n: bigint }[]>`SELECT COUNT(*) AS n FROM "Product"`;
+    return {
+      ok: rows.length === 0,
+      checked: Number(n),
+      differences: rows.map((r) => ({ productId: r.id, name: r.name, code: r.code, unit: r.unit, stock: r.stock, ledger: r.ledger, difference: r.stock.minus(r.ledger), moves: Number(r.moves) })),
+    };
   }
 }

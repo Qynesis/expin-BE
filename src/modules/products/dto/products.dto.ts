@@ -20,9 +20,19 @@ export const ProductSchema = z.object({
   barcode: z.preprocess(blankToNull, z.union([z.null(), z.string().trim().min(3).max(48).regex(/^[\x21-\x7e]+$/, 'Letters, digits and simple signs only, no spaces or *').refine((s) => !s.includes('*'), 'No * in a barcode')]).optional()),
   perCarton: z.preprocess(blankToNull, z.union([z.null(), qty.refine((n) => n > 0, 'Must be more than 0')]).optional()),
   custom: z.record(z.string(), z.union([z.string().max(500), z.number(), z.boolean(), z.null()])).default({}),
+  /** Materials and packaging for ONE unit (fills factory orders and workshop batches). Replaces the whole recipe. */
+  recipe: z
+    .array(z.object({ productId: uuid, qty: qty.refine((n) => n > 0, 'Must be more than 0') }))
+    .max(50, 'At most 50 materials')
+    .refine((l) => new Set(l.map((x) => x.productId)).size === l.length, 'A material is listed twice')
+    .optional(),
+  /** Suppliers we usually buy it from. Replaces the whole list. */
+  supplierIds: z.array(uuid).max(50).optional(),
+  /** Stock already in the warehouse when the product is added (create only): an "opening" stock move. */
+  openingStock: qty.refine((n) => n >= 0, 'Cannot be negative').optional(),
 });
 export type ProductDto = z.infer<typeof ProductSchema>;
-export const UpdateProductSchema = ProductSchema.partial();
+export const UpdateProductSchema = ProductSchema.omit({ openingStock: true }).partial();
 export type UpdateProductDto = z.infer<typeof UpdateProductSchema>;
 
 export const ProductListQuery = z.object({

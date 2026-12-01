@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { dateRange, pageFields, payMethod } from '../../../common/ledger.js';
-import { isoDate, nonNegativeMoney, positiveMoney, positiveQty, uuid } from '../../../common/validation.js';
+import { isoDate, nonNegativeMoney, positiveMoney, positiveQty, qty, uuid } from '../../../common/validation.js';
 import { CUSTOMS_STAGES, EXPORT_STEPS, IMPORT_STEPS, INCOTERMS, MODES, PAYMENT_TERMS } from '../domain/trade-calc.js';
 
 const blankToUndef = (v: unknown) => (v === '' || v === null ? undefined : v);
@@ -13,11 +13,12 @@ export const STAGE = z.enum(CUSTOMS_STAGES);
 export const ShipmentSchema = z.object({
   direction: z.enum(['import', 'export']),
   /** Supplier abroad (import) or buyer abroad (export). */
-  party: z.string().trim().min(1, 'Who is the supplier or buyer?').max(200),
+  /** may be filled in later (the app starts a shipment from its first step and adds the rest after) */
+  party: z.string().trim().max(200).default(''),
   country: text(100),
   productId: z.preprocess(blankToUndef, uuid.optional()),
   productName: text(200),
-  qty: positiveQty,
+  qty: qty.refine((n) => n >= 0, 'Cannot be negative').default(0),
   unit: text(20),
   lcNo: text(60),
   bank: text(200),

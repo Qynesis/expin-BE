@@ -10,6 +10,8 @@
  *   NOT_FOUND           the record does not exist (or belongs to nobody you can see)
  *   ROUTE_NOT_FOUND     no such API route – an app/server version mismatch
  *   CONFLICT            clashes with the current data (e.g. already confirmed)
+ *   CONFIRM_REQUIRED    a big, destructive change (a restore that empties the books) – ask, then
+ *                       repeat it with the confirmation named in `confirmWith`
  *   DUPLICATE           a unique value is taken – `fields[]` names it
  *   CONCURRENT_UPDATE   someone saved the same rows at the same moment – safe to retry
  *   IN_PROGRESS         the same Idempotency-Key is still being saved – retry the same request
@@ -33,6 +35,7 @@ export type ErrorCode =
   | 'NOT_FOUND'
   | 'ROUTE_NOT_FOUND'
   | 'CONFLICT'
+  | 'CONFIRM_REQUIRED'
   | 'DUPLICATE'
   | 'CONCURRENT_UPDATE'
   | 'IN_PROGRESS'

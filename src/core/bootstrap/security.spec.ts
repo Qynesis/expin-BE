@@ -74,7 +74,7 @@ describe('HTTP security (applySecurity)', () => {
 
   it('sends HSTS only in production', async () => {
     expect((await request(app.getHttpServer()).get('/api/v1/ping')).headers['strict-transport-security']).toBeUndefined();
-    const prod = await build({ NODE_ENV: 'production', STORAGE_DRIVER: 'cloudinary', CLOUDINARY_CLOUD_NAME: 'a', CLOUDINARY_API_KEY: 'b', CLOUDINARY_API_SECRET: 'c', DATABASE_URL: 'postgresql://x', MAIL_DRIVER: 'smtp', SMTP_HOST: 'smtp.shop.com', SMTP_USER: 'u', SMTP_PASS: 'p', MAIL_FROM: 'Shop <no-reply@shop.com>', AUTH_CODE_SECRET: 'x'.repeat(40) });
+    const prod = await build({ NODE_ENV: 'production', STORAGE_DRIVER: 'cloudinary', CLOUDINARY_CLOUD_NAME: 'a', CLOUDINARY_API_KEY: 'b', CLOUDINARY_API_SECRET: 'c', DATABASE_URL: 'postgresql://x', MAIL_DRIVER: 'smtp', SMTP_HOST: 'smtp.shop.com', SMTP_USER: 'u', SMTP_PASS: 'p', MAIL_FROM: 'Shop <no-reply@shop.com>', AUTH_CODE_SECRET: 'x'.repeat(40), SECRETS_KEY: Buffer.alloc(32, 7).toString('base64') });
     expect((await request(prod.getHttpServer()).get('/api/v1/ping')).headers['strict-transport-security']).toContain('max-age=31536000');
     await prod.close();
   });

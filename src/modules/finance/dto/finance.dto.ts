@@ -64,7 +64,11 @@ export type DisposeDto = z.infer<typeof DisposeSchema>;
 export const AssetListQuery = z.object({ ...pageFields, status: z.enum(['active', 'disposed']).optional(), category: z.string().max(60).optional() });
 
 // ------------------------------------------------------------------ investors
-export const InvestorSchema = z.object({ name: z.string().trim().min(1, 'Enter the name').max(200), phone: text(40), address: text(500), note: text(2000), joined: isoDate });
+export const InvestorSchema = z.object({
+  name: z.string().trim().min(1, 'Enter the name').max(200), phone: text(40), address: text(500), note: text(2000), joined: isoDate,
+  /** new investors only: first capital put in, in the same save (an "invest" entry, cash in) */
+  capital: positiveMoney.optional(), method: z.string().trim().max(40).default('Cash'), date: isoDate.optional(),
+});
 export type InvestorDto = z.infer<typeof InvestorSchema>;
 export const InvestorMoneySchema = z.object({ investorId: uuid, kind: z.enum(['invest', 'withdraw', 'payout', 'reinvest']), date: isoDate, amount: positiveMoney, method: z.string().trim().max(40).default(''), note: text(500), attachments });
 export type InvestorMoneyDto = z.infer<typeof InvestorMoneySchema>;

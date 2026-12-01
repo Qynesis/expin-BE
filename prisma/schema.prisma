@@ -10,7 +10,10 @@
 //   - ScanLog records every barcode scan at the warehouse, delivery and returns desks.
 
 generator client {
-  provider = "prisma-client-js"
+  provider        = "prisma-client-js"
+  // one SQL query per findX with `include` (LATERAL JOIN + JSON) instead of one query per
+  // relation: each round trip to the database costs ~0.25 s from Bangladesh
+  previewFeatures = ["relationJoins"]
 }
 
 // Prisma 6.19 (pinned in package.json). The URLs MUST stay here – Prisma 6 has no prisma.config.ts
@@ -146,7 +149,20 @@ enum DealerTerms {
 
 enum InvoiceStatus {
   draft
+  /// sent for approval by someone who may not make a bill final; waits for an admin
+  pending
+  /// an admin sent it back with a reason (decisionNote); can be changed and sent again
+  declined
   final
+}
+
+/// A cost the company carries on a sale – office copy only, never on the dealer's bill.
+enum OfficeCostKind {
+  transport
+  cod
+  loading
+  packing
+  other
 }
 
 enum QuoteStatus {
@@ -414,6 +430,9 @@ model User {
   heldAt            DateTime?     @db.Timestamptz(3)
   /// Id of the user who placed the hold.
   heldBy            String?
+  /// Extra rights the Superadmin gives an admin: 'records.edit', 'records.delete' (common/access.ts).
+  /// The Superadmin has them all without a grant; nobody else can hold them.
+  grants            String[]      @default([])
   failedLogins      Int           @default(0)
   lockedUntil       DateTime?     @db.Timestamptz(3)
   lastLoginAt       DateTime?     @db.Timestamptz(3)
@@ -425,6 +444,7 @@ model User {
   createdAt         DateTime      @default(now()) @db.Timestamptz(3)
   updatedAt         DateTime      @updatedAt @db.Timestamptz(3)
   sessions          Session[]
+  noticesRead       NotificationRead[]
   passwordResets    PasswordReset[]
 
   @@index([status])
@@ -1175,9 +1195,20 @@ model Invoice {
   quote           SalesQuote?   @relation(fields: [quoteId], references: [id], onDelete: SetNull)
   sample          Boolean       @default(false)
   finalizedAt     DateTime?     @db.Timestamptz(3)
+  /// Office copy only (with officeCosts): never shown to the dealer.
+  officeNote      String        @default("")
+  /// Who sent it for approval and when (status pending).
+  submittedById   String?       @db.Uuid
+  submittedAt     DateTime?     @db.Timestamptz(3)
+  /// The admin who approved or declined it, when, and the note / decline reason.
+  decidedById     String?       @db.Uuid
+  decidedAt       DateTime?     @db.Timestamptz(3)
+  decisionNote    String        @default("")
   createdAt       DateTime      @default(now()) @db.Timestamptz(3)
   updatedAt       DateTime      @updatedAt @db.Timestamptz(3)
   lines           InvoiceLine[]
+  officeCosts     InvoiceOfficeCost[]
+  expenses        Expense[]
   taxes           InvoiceTax[]
   deliveries      Delivery[]
   returns         SalesReturn[]
@@ -1188,8 +1219,26 @@ model Invoice {
   @@unique([no])
   @@index([dealerId, date])
   @@index([status, date])
+  @@index([submittedById])
   // foreign keys (Postgres does not index them by itself)
   @@index([soldById])
+}
+
+/// The company's own cost of a sale (office copy). Posted as an Expense when the bill becomes final.
+model InvoiceOfficeCost {
+  id        String         @id @default(uuid()) @db.Uuid
+  invoiceId String         @db.Uuid
+  invoice   Invoice        @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  kind      OfficeCostKind
+  label     String         @default("")
+  amount    Decimal        @db.Decimal(14, 2)
+  /// Cash, Bank, bKash … or "Courier deduction"
+  method    String
+  /// The Expense posted when the bill became final.
+  expenseId String?        @db.Uuid
+  sort      Int            @default(0)
+
+  @@index([invoiceId])
 }
 
 model InvoiceLine {
@@ -1367,6 +1416,9 @@ model Expense {
   transporter    String?
   factoryOrderId String?            @db.Uuid
   factoryOrder   FactoryOrder?      @relation(fields: [factoryOrderId], references: [id], onDelete: SetNull)
+  /// Set on the expenses posted from a bill's office costs (removed with the bill).
+  invoiceId      String?            @db.Uuid
+  invoice        Invoice?           @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
   odometer       Int?
   /// [{ id, name, type, size }] of StoredFile rows: receipts and slips.
   attachments    Json?
@@ -1378,6 +1430,7 @@ model Expense {
   @@index([tripId])
   // foreign keys (Postgres does not index them by itself)
   @@index([factoryOrderId])
+  @@index([invoiceId])
   @@index([attachments(ops: JsonbPathOps)], type: Gin, map: "expense_files")
 }
 
@@ -2200,4 +2253,15 @@ model EmailMessage {
   @@index([status, nextAttemptAt])
   @@index([createdAt])
   @@index([to, createdAt])
+}
+
+/// exin-be: which alerts a person has read (docs 06 §6.6). Alerts themselves are worked out from the
+/// books and never stored; each has a stable id for its situation, so "read" holds until it changes.
+model NotificationRead {
+  userId   String   @db.Uuid
+  user     User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  noticeId String   @db.VarChar(200)
+  readAt   DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([userId, noticeId])
 }

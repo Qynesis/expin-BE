@@ -26,6 +26,9 @@ const PAPERS = ['fitness', 'taxToken', 'insurance', 'routePermit', 'license'] as
 const LABEL: Record<string, string> = Object.fromEntries(Object.entries(COST_KINDS).map(([label, key]) => [key, label]));
 const daysBetween = (a: string, b: string) => Math.round((Date.parse(b) - Date.parse(a)) / 864e5);
 
+
+/** TransportCostKind.servicing as stored in the database (@map) – for raw SQL. */
+const SERVICING = 'Servicing';
 @Injectable()
 export class LogisticsService {
   constructor(
@@ -126,16 +129,26 @@ export class LogisticsService {
       this.prisma.vehiclePaper.findMany({ where: { expiresOn: { lte: soon }, vehicle: { archived: false } }, include: { vehicle: { select: { id: true, name: true, regNo: true } } }, orderBy: { expiresOn: 'asc' } }),
       this.prisma.vehicle.findMany({ where: { archived: false, OR: [{ serviceKm: { not: null } }, { serviceDays: { not: null } }] }, select: { id: true, name: true, regNo: true, serviceKm: true, serviceDays: true } }),
     ]);
+    // last servicing and highest odometer for EVERY scheduled vehicle in one query (not 2 per vehicle)
+    const ids = scheduled.map((v) => v.id);
+    const facts = ids.length === 0 ? [] : await this.prisma.$queryRaw<{ id: string; lastDate: Date | null; lastOdo: number | null; odo: number | null }[]>`
+      SELECT v.id,
+        ls.date AS "lastDate", ls.odometer AS "lastOdo",
+        GREATEST((SELECT MAX(e.odometer) FROM "Expense" e WHERE e."vehicleId" = v.id), (SELECT MAX(t."kmEnd") FROM "Trip" t WHERE t."vehicleId" = v.id)) AS odo
+      FROM unnest(${ids}::uuid[]) AS v(id)
+      LEFT JOIN LATERAL (
+        SELECT e.date, e.odometer FROM "Expense" e
+        WHERE e."vehicleId" = v.id AND e."transportKind" = ${SERVICING}::"TransportCostKind"
+        ORDER BY e.date DESC, e."createdAt" DESC LIMIT 1) ls ON true`;
+    const byId = new Map(facts.map((f) => [f.id, f]));
     const services = [];
     for (const v of scheduled) {
-      const last = await this.prisma.expense.findFirst({ where: { vehicleId: v.id, transportKind: 'servicing' }, orderBy: { date: 'desc' }, select: { date: true, odometer: true } });
-      const odo = await this.prisma.$queryRaw<{ odo: number | null }[]>`
-        SELECT GREATEST((SELECT MAX(odometer) FROM "Expense" WHERE "vehicleId" = ${v.id}::uuid), (SELECT MAX("kmEnd") FROM "Trip" WHERE "vehicleId" = ${v.id}::uuid)) AS odo`;
-      const lastDate = last ? fromDbDate(last.date) : '';
+      const f = byId.get(v.id);
+      const lastDate = f?.lastDate ? fromDbDate(f.lastDate) : '';
       const dueDate = v.serviceDays && lastDate ? addDays(lastDate, v.serviceDays) : '';
-      const dueKm = v.serviceKm && last?.odometer != null ? last.odometer + v.serviceKm : null;
+      const dueKm = v.serviceKm && f?.lastOdo != null ? f.lastOdo + v.serviceKm : null;
       const daysLeft = dueDate ? daysBetween(today, dueDate) : null;
-      const kmLeft = dueKm != null && odo[0]?.odo != null ? dueKm - odo[0].odo : null;
+      const kmLeft = dueKm != null && f?.odo != null ? dueKm - f.odo : null;
       const late = (daysLeft != null && daysLeft < 0) || (kmLeft != null && kmLeft < 0) || !lastDate;
       const near = (daysLeft != null && daysLeft <= 7) || (kmLeft != null && kmLeft <= 500);
       if (late || near) services.push({ vehicle: { id: v.id, name: v.name, regNo: v.regNo }, lastDate: lastDate || null, dueDate: dueDate || null, dueKm, daysLeft, kmLeft, state: late ? 'late' : 'soon' });

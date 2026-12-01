@@ -5,6 +5,7 @@
  * Shipment money (invoice value, rate, costs, duty) is removed for roles without "see costs".
  */
 import { Injectable } from '@nestjs/common';
+import { defaultTrade } from '../../../shared/domain/tradeCatalog.js';
 import { Prisma, type Direction } from '@prisma/client';
 import { hasLevel, requireLevel, seesCost } from '../../../common/access.js';
 import { fromDbDate, todayISO, toDbDate } from '../../../common/dates.js';
@@ -37,6 +38,15 @@ const INCLUDE = {
 type Full = Prisma.ShipmentGetPayload<{ include: typeof INCLUDE }>;
 type Trade = { incoterm?: string; freight?: number; insurance?: number; procedure?: string; claimTax?: boolean; sourceImportId?: string; realisedFc?: number; realisedRate?: number; realisedOn?: string; currency?: string; events?: { id: string; date: string; place: string; text: string }[]; [k: string]: unknown };
 
+
+/**
+ * A shipment's terms to change: what is saved, on top of the app's defaults (defaultTrade), so a
+ * shipment that never had its terms filled in still gets a complete TradeInfo – never a partial one.
+ */
+const tradeOf = (s: { direction: string; trade: Prisma.JsonValue | null }): Trade => ({
+  ...(defaultTrade(s.direction === 'outbound' ? 'export' : 'import') as unknown as Trade),
+  ...((s.trade ?? {}) as Trade),
+});
 @Injectable()
 export class TradeService {
   constructor(
@@ -67,23 +77,32 @@ export class TradeService {
   }
 
   /** Landed cost per unit of the import a re-export came in on. */
-  private async sourcePerUnit(db: Tx | PrismaService, trade: Trade | null): Promise<number | null> {
-    if (!trade?.sourceImportId) return null;
-    const src = await db.shipment.findUnique({ where: { id: trade.sourceImportId }, include: { costs: true } });
-    if (!src || src.direction !== 'inbound') return null;
-    return shipmentCalc({ direction: 'import', qty: src.qty.toNumber(), usd: src.usd.toNumber(), rate: src.rate.toNumber(), costs: src.costs.map((c) => ({ amount: c.amount.toNumber(), recoverable: c.recoverable })), steps: {} }).perUnit;
+  /** Landed cost per unit of each re-export's source import, in ONE query for any number of shipments. */
+  private async sourcesPerUnit(db: Tx | PrismaService, shipments: readonly { direction: Full['direction']; trade: Full['trade'] }[]): Promise<Map<string, number | null>> {
+    const ids = [...new Set(shipments.filter((x) => x.direction === 'outbound').map((x) => (x.trade as Trade | null)?.sourceImportId).filter((id): id is string => !!id))];
+    const out = new Map<string, number | null>();
+    if (ids.length === 0) return out;
+    const sources = await db.shipment.findMany({ where: { id: { in: ids } }, select: { id: true, direction: true, qty: true, usd: true, rate: true, costs: { select: { amount: true, recoverable: true } } } });
+    for (const src of sources) {
+      out.set(src.id, src.direction !== 'inbound' ? null : shipmentCalc({ direction: 'import', qty: src.qty.toNumber(), usd: src.usd.toNumber(), rate: src.rate.toNumber(), costs: src.costs.map((c) => ({ amount: c.amount.toNumber(), recoverable: c.recoverable })), steps: {} }).perUnit);
+    }
+    return out;
   }
 
-  private async view(who: AuthUser, s: Full, db: Tx | PrismaService = this.prisma) {
+  /**
+   * One shipment as the app sees it. `pre` carries what a list already loaded once for every row
+   * (the customs regime, source imports), so a page of 50 costs 2 extra queries, not 100.
+   */
+  private async view(who: AuthUser, s: Full, db: Tx | PrismaService = this.prisma, pre?: { regime: Awaited<ReturnType<TradeService['regime']>>; sources: Map<string, number | null> }) {
     const dir = fromDb(s.direction);
     const trade = (s.trade ?? null) as Trade | null;
     const steps = this.stepMap(s);
+    const [regime, sources] = pre ? [pre.regime, pre.sources] : await Promise.all([this.regime(db), this.sourcesPerUnit(db, [s])]);
     const calc = shipmentCalc({
       direction: dir, qty: s.qty.toNumber(), usd: s.usd.toNumber(), rate: s.rate.toNumber(), unitCost: s.unitCost?.toNumber(), productCost: s.product?.cost.toNumber(),
-      sourcePerUnit: dir === 'export' ? await this.sourcePerUnit(db, trade) : null,
+      sourcePerUnit: dir === 'export' && trade?.sourceImportId ? (sources.get(trade.sourceImportId) ?? null) : null,
       costs: s.costs.map((c) => ({ amount: c.amount.toNumber(), recoverable: c.recoverable })), steps,
     });
-    const regime = await this.regime(db);
     const cu = s.customs;
     const val = customsValuation({ direction: dir, usd: s.usd.toNumber(), rate: s.rate.toNumber(), costs: s.costs.map((c) => ({ type: c.type, amount: c.amount.toNumber() })) }, trade, regime);
     const duty = dutyQuote({ ...val, exportShipment: dir === 'export', rates: (cu?.rates ?? {}) as Partial<Record<DutyKey, number>>, avOverride: cu?.av.toNumber(), regime, procedure: trade?.procedure });
@@ -128,12 +147,13 @@ export class TradeService {
         FROM "Shipment" s`;
       where.id = { in: rows.filter((r) => (!q.next || r.next === q.next) && (q.open === undefined || r.open === q.open)).map((r) => r.id) };
     }
-    const [rows, total] = await Promise.all([
+    const [rows, total, regime] = await Promise.all([
       this.prisma.shipment.findMany({ where, orderBy: { createdAt: 'desc' }, ...skipTake(q), include: INCLUDE }),
       this.prisma.shipment.count({ where }),
+      this.regime(this.prisma),
     ]);
-    const items = [];
-    for (const s of rows) items.push(await this.view(who, s));
+    const pre = { regime, sources: await this.sourcesPerUnit(this.prisma, rows) };
+    const items = await Promise.all(rows.map((s) => this.view(who, s, this.prisma, pre)));
     return toPage(items, total, q);
   }
 
@@ -149,7 +169,7 @@ export class TradeService {
     return this.prisma.tx(async (tx) => {
       const prod = dto.productId ? await tx.product.findUnique({ where: { id: dto.productId }, select: { id: true, name: true, unit: true } }) : null;
       if (dto.productId && !prod) throw DomainError.badRequest('That item does not exist.');
-      if (!prod && !dto.productName) throw DomainError.badRequest('Say what is being shipped.');
+      // the item and quantity may come later (saveShipmentBasics); the stock step checks them
       const exp = dto.direction === 'export';
       const no = docNo(exp ? 'EXP' : 'IMP', await nextNo(tx, exp ? 'exp' : 'imp'), 3);
       const keys = stepKeys(dto.direction);
@@ -181,7 +201,7 @@ export class TradeService {
       }
       const prod = dto.productId ? await tx.product.findUnique({ where: { id: dto.productId }, select: { id: true, name: true, unit: true } }) : null;
       if (dto.productId && !prod) throw DomainError.badRequest('That item does not exist.');
-      if (!prod && !dto.productName) throw DomainError.badRequest('Say what is being shipped.');
+      // the item and quantity may come later (saveShipmentBasics); the stock step checks them
       await tx.shipment.update({ where: { id }, data: { productId: prod?.id ?? null, productName: prod?.name ?? dto.productName, qty: round3(dto.qty), unit: prod?.unit ?? dto.unit } });
       await tx.customsInfo.upsert({ where: { shipmentId: id }, create: { shipmentId: id, hsCode: dto.hsCode }, update: { hsCode: dto.hsCode } });
       return this.finish(tx, who, id, 'shipment.basics_saved');
@@ -244,6 +264,7 @@ export class TradeService {
         create: { shipmentId: id, key: k, date, note: dto.note || null, by: who.name },
         update: { date, note: dto.note || null, by: who.name },
       });
+      if (isStock && s.productId && !s.qty.greaterThan(0)) throw DomainError.badRequest('Enter the quantity before the goods move in or out of stock.');
       if (isStock && s.productId) {
         await lockProducts(tx, [s.productId]);
         const prod = await tx.product.findUnique({ where: { id: s.productId }, select: { cost: true } });
@@ -429,7 +450,7 @@ export class TradeService {
   // ================================================================ tracking timeline
   private async events(tx: Tx, id: string, fn: (list: NonNullable<Trade['events']>) => NonNullable<Trade['events']>) {
     const s = await this.lock(tx, id);
-    const trade = { ...((s.trade ?? {}) as Trade) };
+    const trade = tradeOf(s);
     trade.events = fn([...(trade.events ?? [])]).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
     await tx.shipment.update({ where: { id }, data: { trade: trade as Prisma.InputJsonValue } });
   }
@@ -472,7 +493,7 @@ export class TradeService {
     return this.prisma.tx(async (tx) => {
       const s = await this.lock(tx, id);
       if (s.direction !== 'outbound') throw DomainError.badRequest('Only exports have proceeds to realise.');
-      const t = { ...((s.trade ?? {}) as Trade) };
+      const t = tradeOf(s);
       const before = t.realisedFc ?? 0;
       const invoiced = s.usd.toNumber();
       if (before + dto.amountFc > invoiced * 1.05) throw DomainError.badRequest(`That is more than the ${t.currency ?? 'USD'} ${invoiced} invoiced.`);

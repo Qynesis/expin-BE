@@ -80,10 +80,14 @@ export class MoneyService {
     const t = toDbDate(date);
     const [co, byMethod, transfers] = await Promise.all([
       this.prisma.company.findUnique({ where: { id: 1 }, select: { openingCash: true, openingAccounts: true } }),
-      this.prisma.$queryRaw<{ method: string; in: Prisma.Decimal; out: Prisma.Decimal }[]>`SELECT method, SUM("in") AS in, SUM("out") AS out FROM v_cash_entries WHERE date <= ${t} GROUP BY method`,
-      this.prisma.accountTransfer.findMany({ where: { date: { lte: t } }, select: { from: true, to: true, amount: true } }),
+      this.prisma.$queryRaw<{ method: string; in: Prisma.Decimal; out: Prisma.Decimal; dayIn: Prisma.Decimal; dayOut: Prisma.Decimal }[]>`
+        SELECT method, SUM("in") AS in, SUM("out") AS out,
+               COALESCE(SUM("in") FILTER (WHERE date = ${t}), 0) AS "dayIn", COALESCE(SUM("out") FILTER (WHERE date = ${t}), 0) AS "dayOut"
+        FROM v_cash_entries WHERE date <= ${t} GROUP BY method`,
+      this.prisma.accountTransfer.findMany({ where: { date: { lte: t } }, select: { from: true, to: true, amount: true, date: true } }),
     ]);
-    const rows = new Map(ACCOUNTS.map((a) => [a, { account: a, opening: d(0), in: d(0), out: d(0), balance: d(0) }]));
+    // "In this day" / "Out this day" per account, next to the running balance
+    const rows = new Map(ACCOUNTS.map((a) => [a, { account: a, opening: d(0), in: d(0), out: d(0), dayIn: d(0), dayOut: d(0), balance: d(0) }]));
     const opening = (co?.openingAccounts ?? {}) as Record<string, number>;
     let others = d(0);
     for (const [k, v] of Object.entries(opening)) {
@@ -96,10 +100,16 @@ export class MoneyService {
       const r = rows.get(accountOf(m.method))!;
       r.in = r.in.plus(m.in);
       r.out = r.out.plus(m.out);
+      r.dayIn = r.dayIn.plus(m.dayIn);
+      r.dayOut = r.dayOut.plus(m.dayOut);
     }
     for (const t2 of transfers) {
       rows.get(accountOf(t2.from))!.out = rows.get(accountOf(t2.from))!.out.plus(t2.amount);
       rows.get(accountOf(t2.to))!.in = rows.get(accountOf(t2.to))!.in.plus(t2.amount);
+      if (t2.date.getTime() === t.getTime()) {
+        rows.get(accountOf(t2.from))!.dayOut = rows.get(accountOf(t2.from))!.dayOut.plus(t2.amount);
+        rows.get(accountOf(t2.to))!.dayIn = rows.get(accountOf(t2.to))!.dayIn.plus(t2.amount);
+      }
     }
     const list = [...rows.values()].map((r) => ({ ...r, balance: r.opening.plus(r.in).minus(r.out) })).filter((r) => r.account !== 'Other' || !r.balance.isZero());
     return { date, accounts: list, total: list.reduce((a, r) => a.plus(r.balance), d(0)) };
@@ -148,7 +158,7 @@ export class MoneyService {
 
   // ================================================================ tax and VAT
   private async note(tx: Tx, who: AuthUser, n: { area: ChangeArea; subject: string; from?: string | null; to?: string | null; note: string; effective?: string | null; date?: string }) {
-    await tx.changeNote.create({ data: { date: toDbDate(n.date ?? todayISO()), area: n.area, subject: n.subject, from: n.from ?? null, to: n.to ?? null, note: n.note, by: who.name, effective: n.effective ? toDbDate(n.effective) : null } });
+    return tx.changeNote.create({ data: { date: toDbDate(n.date ?? todayISO()), area: n.area, subject: n.subject, from: n.from ?? null, to: n.to ?? null, note: n.note, by: who.name, effective: n.effective ? toDbDate(n.effective) : null } });
   }
 
   async taxSetup(who: AuthUser) {
@@ -270,9 +280,9 @@ export class MoneyService {
   addNote(who: AuthUser, dto: ChangeNoteDto) {
     requireLevel(who, 'accounts', 'edit');
     return this.prisma.tx(async (tx) => {
-      await this.note(tx, who, dto);
+      const row = await this.note(tx, who, dto);
       await this.done(tx, who, 'note.added', 'changeNote');
-      return { ok: true as const };
+      return row; // the created note, with its id (like every create route)
     });
   }
 

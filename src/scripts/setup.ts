@@ -15,7 +15,7 @@ import { ensureSetup, resetSuperadminPassword } from '../modules/setup/domain/se
 async function main(): Promise<void> {
   const env = loadEnv();
   // same connection settings as the server (pgbouncer mode, wake-up timeout for Neon)
-  const db = new PrismaClient({ datasourceUrl: withPoolSettings(env.DATABASE_URL, 2) });
+  const db = new PrismaClient({ datasourceUrl: withPoolSettings(env.DATABASE_URL, 2, env.DB_PGBOUNCER_MODE) });
   try {
     if (process.argv.includes('--reset-password')) {
       const password = env.SUPERADMIN_PASSWORD ?? randomBytes(18).toString('base64url');

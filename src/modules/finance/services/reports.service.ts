@@ -1,6 +1,7 @@
 /**
  * Reports (docs 04 §4.10, §4.25): profit and loss per month (the app's profitAndLoss), sales over time,
- * payables, and the dashboard. Every figure is summed in SQL from the records; profit needs "see profit".
+ * payables, and the dashboard. P&L comes from the app's own profitAndLoss over the cached books (the same
+ * numbers the app shows); sales and the dashboard are summed in SQL. Profit needs "see profit".
  *
  *   P&L   sales (net of discount and inclusive tax) + export sales − cost of goods − export cost = gross;
  *         expenses = salaries + commission + wages + contract work + Transport + other heads (one-time and
@@ -9,69 +10,47 @@
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { requireLevel, seesCost, seesProfit } from '../../../common/access.js';
-import { addDays, addMonths, todayISO, toDbDate } from '../../../common/dates.js';
+import { addMonths, todayISO, toDbDate } from '../../../common/dates.js';
 import { DomainError } from '../../../common/errors/domain.error.js';
 import { d } from '../../../common/money.js';
 import { PrismaService } from '../../../infra/prisma/prisma.service.js';
 import type { AuthUser } from '../../auth/types/auth-context.js';
-import { ExpensesService } from '../../expenses/services/expenses.service.js';
-import { StaffService } from '../../people/services/staff.service.js';
+import { BooksService } from '../../books/books.service.js';
+import { payables } from '../../../shared/domain/calc/payables.js';
+import { profitAndLoss } from '../../../shared/domain/calc/reports.js';
+import type { Db } from '../../../shared/domain/types.js';
 
-const monthRange = (m: string) => ({ from: `${m}-01`, to: addDays(`${addMonths(m, 1)}-01`, -1) });
-const n = (x: Prisma.Decimal | number | null | undefined) => Number(x ?? 0);
 const r2 = (x: number) => Math.round(x * 100) / 100;
 
 @Injectable()
 export class ReportsService {
   constructor(
     private readonly prisma: PrismaService,
-    private readonly expenses: ExpensesService,
-    private readonly staff: StaffService,
+    private readonly books: BooksService,
   ) {}
 
-  /** profitAndLoss(month) without an access check (investors' profit pool uses it). */
-  async pnlFor(m: string) {
-    const { from, to } = monthRange(m);
-    const [f, t] = [toDbDate(from), toDbDate(to)];
-    const [[sales], [exp], [dep], gains, pr, ex] = await Promise.all([
-      this.prisma.$queryRaw<{ sales: Prisma.Decimal; cogs: Prisma.Decimal; invoices: bigint }[]>`
-        SELECT COALESCE(SUM((SELECT COALESCE(SUM(l.qty * l.price), 0) FROM "InvoiceLine" l WHERE l."invoiceId" = i.id) - i.discount
-                 - (SELECT COALESCE(SUM(x.amount), 0) FROM "InvoiceTax" x WHERE x."invoiceId" = i.id AND x.inclusive)), 0) AS sales,
-               COALESCE(SUM((SELECT COALESCE(SUM(l.qty * COALESCE(l.cost, 0)), 0) FROM "InvoiceLine" l WHERE l."invoiceId" = i.id)), 0) AS cogs,
-               COUNT(*) AS invoices
-        FROM "Invoice" i WHERE i.status = 'final' AND NOT i.sample AND i.date BETWEEN ${f} AND ${t}`,
-      this.prisma.$queryRaw<{ sales: Prisma.Decimal; cost: Prisma.Decimal; count: bigint }[]>`
-        SELECT COALESCE(SUM(s.usd * s.rate), 0) AS sales,
-               COALESCE(SUM(s.qty * COALESCE(s."unitCost", 0) + (SELECT COALESCE(SUM(c.amount), 0) FROM "ShipmentCost" c WHERE c."shipmentId" = s.id)), 0) AS cost,
-               COUNT(*) AS count
-        FROM "Shipment" s JOIN "ShipmentStep" st ON st."shipmentId" = s.id AND st.key = 'shipped'
-        WHERE s.direction = 'export' AND st.date BETWEEN ${f} AND ${t}`,
-      this.prisma.$queryRaw<{ amount: Prisma.Decimal }[]>`SELECT COALESCE(SUM(amount), 0) AS amount FROM "AssetDepreciation" WHERE month = ${m}`,
-      this.prisma.$queryRaw<{ gain: Prisma.Decimal }[]>`
-        SELECT COALESCE(a."disposalAmount", 0) - (a.cost - COALESCE((SELECT SUM(x.amount) FROM "AssetDepreciation" x WHERE x."assetId" = a.id), 0)) AS gain
-        FROM "FixedAsset" a WHERE a.status = 'disposed' AND a."disposedOn" BETWEEN ${f} AND ${t}`,
-      this.staff.payrollFor(m),
-      // the current month counts charges up to today only, as the app does
-      this.expenses.overview({ from, to: to > todayISO() ? todayISO() : to }),
-    ]);
-    const gross = r2(n(sales.sales) + n(exp.sales) - n(sales.cogs) - n(exp.cost));
-    const transport = n(ex.heads.find((h) => h.head === 'Transport')?.total);
-    const lines = [
-      { label: 'Salaries', amount: n(pr.totals.salary) },
-      { label: 'Sales commission', amount: n(pr.totals.commission) },
-      ...(n(pr.totals.wages) ? [{ label: 'Workers’ daily wages', amount: n(pr.totals.wages) }] : []),
-      ...(n(pr.totals.contractPaid) ? [{ label: 'Contract work', amount: n(pr.totals.contractPaid) }] : []),
-      { label: 'Transport', amount: transport },
-      ...ex.heads.filter((h) => h.head !== 'Transport').map((h) => ({ label: h.head, amount: n(h.total) })),
-      ...(n(dep.amount) > 0 ? [{ label: 'Depreciation of fixed assets', amount: n(dep.amount) }] : []),
-    ];
-    const assetGain = r2(gains.reduce((a, g) => a + n(g.gain), 0));
-    const expensesTotal = r2(lines.reduce((a, l) => a + l.amount, 0));
+  /**
+   * profitAndLoss(month) without an access check: the app's own calculation over the cached books
+   * (BooksService), so one small version query instead of a dozen queries per month, and the same
+   * figures as the app to the paisa. Same answer shape as before:
+   * { month, sales, invoices, cogs, exportSales, exportCost, exports, gross, expenses[], expensesTotal, assetGain, net }
+   */
+  async pnlFor(m: string, db?: Db) {
+    const p = profitAndLoss(db ?? (await this.books.get()), m);
+    const expenses = p.expenses.map((e) => ({ label: e.label, amount: r2(e.amount) }));
+    const expensesTotal = r2(expenses.reduce((a, e) => a + e.amount, 0));
     return {
-      month: m, sales: r2(n(sales.sales)), invoices: Number(sales.invoices), cogs: r2(n(sales.cogs)),
-      exportSales: r2(n(exp.sales)), exportCost: r2(n(exp.cost)), exports: Number(exp.count),
-      gross, expenses: lines, expensesTotal, assetGain, net: r2(gross - expensesTotal + assetGain),
+      month: m, sales: r2(p.sales), invoices: p.invoices, cogs: r2(p.cogs), exportSales: r2(p.exportSales), exportCost: r2(p.exportCost), exports: p.exports,
+      gross: r2(p.gross), expenses, expensesTotal, assetGain: r2(p.assetGain), net: r2(p.net),
     };
+  }
+
+  /** Σ net profit of every month from `fromMonth` to `toMonth` (the investors' profit pool). */
+  async netProfitBetween(fromMonth: string, toMonth: string, db?: Db): Promise<number> {
+    const books = db ?? (await this.books.get());
+    let total = 0;
+    for (let m = fromMonth; m <= toMonth; m = addMonths(m, 1)) total += profitAndLoss(books, m).net;
+    return r2(total);
   }
 
   async pnl(who: AuthUser, m: string) {
@@ -86,9 +65,8 @@ export class ReportsService {
     if (!seesProfit(who)) throw DomainError.forbidden('Your role cannot see profit.');
     const months: string[] = [];
     for (let m = from; m <= to && months.length < 24; m = addMonths(m, 1)) months.push(m);
-    const rows = [];
-    for (const m of months) rows.push(await this.pnlFor(m));
-    return rows;
+    const db = await this.books.get();
+    return Promise.all(months.map((m) => this.pnlFor(m, db)));
   }
 
   /** Sales by day or month, with per-dealer / per-item / per-person breakdowns for the period. */
@@ -124,24 +102,23 @@ export class ReportsService {
   }
 
   /** What we owe: suppliers (bills − payments) and factories (bills − payments), biggest first. */
+  /**
+   * What we owe (the app's payables(): calc/payables.ts, so it matches every screen): suppliers,
+   * factory orders billed above what was paid (per order, as the app counts them), and hired
+   * transporters' unpaid fares.
+   */
   async payables(who: AuthUser) {
     requireLevel(who, ['suppliers', 'cashbook', 'reports', 'factory-orders'], 'view');
-    const [suppliers, factories] = await Promise.all([
-      this.prisma.$queryRaw<{ id: string; name: string; due: Prisma.Decimal }[]>`
-        SELECT s.id, s.name,
-          s.opening + COALESCE((SELECT SUM(ROUND(p.qty * p.rate, 2) + COALESCE(p.tax, 0)) FROM "Purchase" p WHERE p."supplierId" = s.id), 0)
-          - COALESCE((SELECT SUM(x.amount) FROM "SupplierPayment" x WHERE x."supplierId" = s.id), 0) AS due
-        FROM "Supplier" s`,
-      this.prisma.$queryRaw<{ id: string; name: string; due: Prisma.Decimal }[]>`
-        SELECT f.id, f.name,
-          COALESCE((SELECT SUM(b.amount) FROM "FactoryBill" b JOIN "FactoryOrder" o ON o.id = b."orderId" WHERE o."factoryId" = f.id), 0)
-          - COALESCE((SELECT SUM(p.amount) FROM "FactoryPayment" p JOIN "FactoryOrder" o ON o.id = p."orderId" WHERE o."factoryId" = f.id), 0) AS due
-        FROM "Factory" f`,
-    ]);
-    const owe = <T extends { due: Prisma.Decimal }>(rows: T[]) => rows.filter((r) => d(r.due).greaterThan(0)).sort((a, b) => d(b.due).comparedTo(d(a.due)));
-    const s = owe(suppliers);
-    const f2 = owe(factories);
-    return { suppliers: s, factories: f2, total: [...s, ...f2].reduce((a, r) => a.plus(r.due), d(0)) };
+    const db = await this.books.get();
+    const p = payables(db);
+    const uuidOf = new Map(db.factoryOrders.map((o) => [o.id, (o as { uuid?: string }).uuid ?? o.id]));
+    return {
+      suppliers: p.rows.filter((r) => r.kind === 'supplier').map((r) => ({ id: r.supplierId, name: r.name, due: r.due, meta: r.meta })),
+      factories: p.rows.filter((r) => r.kind === 'factory').map((r) => ({ orderId: uuidOf.get(r.orderId) ?? r.orderId, orderNo: r.orderId, name: r.name, due: r.due })),
+      transporters: p.rows.filter((r) => r.kind === 'transport').map((r) => ({ name: r.name, due: r.due, meta: r.meta })),
+      rows: p.rows,
+      total: p.total,
+    };
   }
 
   /** The dashboard's headline figures, in one round trip per group. */
@@ -150,7 +127,7 @@ export class ReportsService {
     const today = todayISO();
     const m = today.slice(0, 7);
     const [t, mf] = [toDbDate(today), toDbDate(`${m}-01`)];
-    const [[sales], [cash], [counts], [dues], co] = await Promise.all([
+    const [[sales], [cash], [counts], [dues], co, stock] = await Promise.all([
       this.prisma.$queryRaw<{ today: Prisma.Decimal; month: Prisma.Decimal; bills: bigint }[]>`
         SELECT COALESCE(SUM(amount) FILTER (WHERE date = ${t}), 0) AS today, COALESCE(SUM(amount), 0) AS month, COUNT(DISTINCT "invoiceId") AS bills
         FROM v_sale_facts WHERE date >= ${mf}`,
@@ -172,6 +149,7 @@ export class ReportsService {
             - COALESCE((SELECT SUM(x.credit) FROM "Delivery" x WHERE x."dealerId" = dl.id AND x.cancelled AND x.credit IS NOT NULL), 0) AS due
           FROM "Dealer" dl WHERE NOT dl.sample) t WHERE due > 0`,
       this.prisma.company.findUnique({ where: { id: 1 }, select: { openingCash: true, salesTarget: true } }),
+      seesCost(who) ? this.prisma.$queryRaw<{ v: Prisma.Decimal }[]>`SELECT COALESCE(SUM(GREATEST(stock, 0) * cost), 0) AS v FROM "Product" WHERE NOT archived` : null,
     ]);
     const opening = d(co?.openingCash ?? 0).plus(cash.before);
     return {
@@ -183,7 +161,7 @@ export class ReportsService {
       pendingDeliveries: Number(counts.pending),
       toReceive: Number(counts.toReceive),
       overdueToReceive: Number(counts.overdueIn),
-      ...(seesCost(who) ? { stockValue: (await this.prisma.$queryRaw<{ v: Prisma.Decimal }[]>`SELECT COALESCE(SUM(GREATEST(stock, 0) * cost), 0) AS v FROM "Product" WHERE NOT archived`)[0].v } : {}),
+      ...(stock ? { stockValue: stock[0].v } : {}),
     };
   }
 }

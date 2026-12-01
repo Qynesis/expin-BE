@@ -1,7 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
-import type { AuthUser } from '../../modules/auth/types/auth-context.js';
+import { SYSTEM_USER_ID, type AuthUser } from '../../modules/auth/types/auth-context.js';
 import { PrismaService, type Tx } from '../prisma/prisma.service.js';
+import { deferAudit } from '../prisma/tx-finish.js';
 
 export interface AuditEntry {
   action: string;
@@ -26,9 +27,10 @@ export class AuditService {
   constructor(private readonly prisma: PrismaService) {}
 
   private row(who: AuthUser | null, e: AuditEntry, meta?: RequestMeta): Prisma.AuditLogCreateInput {
+    const system = !who || who.userId === SYSTEM_USER_ID;
     return {
-      actorType: who ? 'user' : 'system',
-      actorId: who?.userId ?? null,
+      actorType: system ? 'system' : 'user',
+      actorId: system ? null : who.userId,
       action: e.action,
       target: e.target ?? '',
       detail: (e.detail ?? {}) as Prisma.InputJsonValue,
@@ -39,7 +41,10 @@ export class AuditService {
 
   /** Inside a command's transaction: the audit row commits or rolls back with the change. */
   async inTx(tx: Tx, who: AuthUser, e: AuditEntry): Promise<void> {
-    await tx.auditLog.create({ data: this.row(who, e) });
+    const row = this.row(who, e);
+    // held and written together with the books-version bump just before COMMIT (tx-finish.ts)
+    if (deferAudit(tx, { actorType: row.actorType, actorId: row.actorId ?? null, action: row.action, target: row.target ?? '', detail: row.detail, ip: row.ip ?? '', requestId: row.requestId ?? '' })) return;
+    await tx.auditLog.create({ data: row });
   }
 
   /**

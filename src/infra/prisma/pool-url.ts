@@ -4,10 +4,14 @@
  *   pool_timeout      seconds a query waits for a free connection before failing (→ 503)
  *   connect_timeout   seconds to open a connection – 15 s, because a sleeping Neon database
  *                     takes a few seconds to wake up on the first request
- *   pgbouncer=true    only for a pooled address (Neon's "-pooler" host): turns off the
- *                     prepared-statement cache that a transaction pooler cannot keep
+ *   pgbouncer=true    ONLY when asked (DB_PGBOUNCER_MODE=true) and the host is pooled. It wraps
+ *                     every single query in BEGIN … DEALLOCATE ALL … COMMIT and turns off the
+ *                     prepared-statement cache: ~5 round trips per query instead of 1. Neon's
+ *                     pooler (PgBouncer ≥ 1.22) keeps prepared statements, so it is not needed
+ *                     there; turn it on only for an old PgBouncer that fails with
+ *                     "prepared statement … already exists".
  */
-export function withPoolSettings(url: string, poolSize: number): string {
+export function withPoolSettings(url: string, poolSize: number, pgbouncerMode = false): string {
   try {
     const u = new URL(url);
     const set = (key: string, value: string) => {
@@ -16,7 +20,7 @@ export function withPoolSettings(url: string, poolSize: number): string {
     set('connection_limit', String(poolSize));
     set('pool_timeout', '10');
     set('connect_timeout', '15');
-    if (isPooledHost(u.hostname)) set('pgbouncer', 'true');
+    if (pgbouncerMode && isPooledHost(u.hostname)) set('pgbouncer', 'true');
     return u.toString();
   } catch {
     return url; // not a URL we can parse – Prisma reports the problem on connect

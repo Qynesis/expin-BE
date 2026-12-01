@@ -5,17 +5,24 @@ import { skipTake, toPage } from '../../../common/pagination.js';
 import { AuditService } from '../../../infra/audit/audit.service.js';
 import { hashPassword } from '../../../infra/crypto/password.js';
 import { PrismaService, type Tx } from '../../../infra/prisma/prisma.service.js';
+import { forgetSignedInUsers } from '../../auth/services/auth-cache.js';
 import type { AuthUser } from '../../auth/types/auth-context.js';
+
+/** After a committed change to who someone is or what they may do: signed-in checks read it fresh. */
+const committed = <T>(r: T): T => {
+  forgetSignedInUsers();
+  return r;
+};
 import { SessionService } from '../../auth/services/session.service.js';
 import { EmailOutboxService } from '../../email/services/email-outbox.service.js';
 import { SYSTEM_ROLES } from '../../roles/domain/permissions.js';
-import type { CreateAdminDto, CreateUserDto, HoldDto, SetPasswordDto, UpdateUserDto, UserListQueryDto } from '../dto/users.dto.js';
+import type { CreateAdminDto, CreateUserDto, HoldDto, SetPasswordDto, UpdateUserDto, UserListQueryDto, GrantsDto } from '../dto/users.dto.js';
 import { giveRoleRefusal, manageRefusal } from '../domain/users.rules.js';
 
 /** Fields of a user that leave the server. Never the password hash. */
 const PUBLIC_USER = {
   id: true, name: true, email: true, phone: true, status: true, holdReason: true, heldAt: true, heldBy: true,
-  lockedUntil: true, lastLoginAt: true, passwordChangedAt: true, employeeId: true, createdBy: true, createdAt: true,
+  lockedUntil: true, lastLoginAt: true, passwordChangedAt: true, employeeId: true, createdBy: true, createdAt: true, grants: true,
   role: { select: { id: true, key: true, name: true } },
 } satisfies Prisma.UserSelect;
 
@@ -143,6 +150,8 @@ export class UsersService {
         const role = await this.findRole(tx, dto.roleId);
         this.assertCanGiveRole(who, role.key);
         data.roleId = role.id;
+        // the record rights belong to the admin role: another role drops them
+        if (role.key !== SYSTEM_ROLES.admin.key) data.grants = [];
       }
 
       const user = await tx.user.update({ where: { id: userId }, data, select: PUBLIC_USER });
@@ -153,7 +162,24 @@ export class UsersService {
         detail: { fields: Object.keys(data), ...(data.roleId ? { role: user.role.key } : {}) },
       });
       return user;
-    });
+    }).then(committed);
+  }
+
+  /**
+   * The Superadmin gives an admin rights over saved records (common/access.ts GRANTS):
+   * 'records.edit' corrects a posted payment, expense or transfer; 'records.delete' removes one,
+   * and removes returns, stock adjustments, workshop runs, payroll runs and final bills.
+   * Replaces the admin's list; [] takes every right away. Live at once (signed-in cache cleared).
+   */
+  async setGrants(who: AuthUser, userId: string, dto: GrantsDto) {
+    return this.prisma.tx(async (tx) => {
+      const target = await this.findTarget(tx, userId);
+      if (target.role.key !== SYSTEM_ROLES.admin.key) throw DomainError.badRequest('Only an admin can be given these rights. Make the account an admin first.');
+      const grants = [...new Set(dto.grants)].sort();
+      const user = await tx.user.update({ where: { id: userId }, data: { grants }, select: PUBLIC_USER });
+      await this.audit.inTx(tx, who, { action: 'user.grants.changed', target: `user:${userId}`, detail: { grants } });
+      return user;
+    }).then(committed);
   }
 
   /** A new password for someone. They are signed out everywhere and sign in with the new one. */
@@ -203,7 +229,7 @@ export class UsersService {
       await this.audit.inTx(tx, who, { action: 'user.released', target: `user:${userId}` });
       await this.emails.queue({ to: target.email, toName: target.name, template: 'account.released', data: { name: target.name }, createdBy: who.userId }, tx);
       return u;
-    });
+    }).then(committed);
   }
 
   /** Clear a lockout after too many wrong passwords, without changing the password. */
@@ -213,7 +239,7 @@ export class UsersService {
       const u = await tx.user.update({ where: { id: userId }, data: { failedLogins: 0, lockedUntil: null }, select: PUBLIC_USER });
       await this.audit.inTx(tx, who, { action: 'user.unlocked', target: `user:${userId}` });
       return u;
-    });
+    }).then(committed);
   }
 
   async remove(who: AuthUser, userId: string) {
@@ -223,6 +249,7 @@ export class UsersService {
       await this.audit.inTx(tx, who, { action: 'user.removed', target: `user:${userId}` });
       await tx.user.delete({ where: { id: userId } }); // sessions go with it (ON DELETE CASCADE)
     });
+    forgetSignedInUsers();
     return { ok: true };
   }
 }

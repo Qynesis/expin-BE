@@ -4,7 +4,13 @@ import type { Prisma } from '@prisma/client';
 import { DomainError } from '../../../common/errors/domain.error.js';
 import { AuditService } from '../../../infra/audit/audit.service.js';
 import { PrismaService } from '../../../infra/prisma/prisma.service.js';
+import { forgetSignedInUsers } from '../../auth/services/auth-cache.js';
 import type { AuthUser } from '../../auth/types/auth-context.js';
+
+const committed = <T>(r: T): T => {
+  forgetSignedInUsers();
+  return r;
+};
 import { PAGES, parsePerms, parseSee } from '../domain/permissions.js';
 import type { RoleDto, UpdateRoleDto } from '../dto/roles.dto.js';
 
@@ -69,7 +75,7 @@ export class RolesService {
       });
       await this.audit.inTx(tx, who, { action: 'role.updated', target: `role:${roleId}`, detail: { fields: Object.keys(dto) } });
       return { id: updated.id, key: updated.key, name: updated.name, perms: parsePerms(updated.perms), see: parseSee(updated.see) };
-    });
+    }).then(committed);
   }
 
   remove(who: AuthUser, roleId: string) {
@@ -81,6 +87,6 @@ export class RolesService {
       await tx.role.delete({ where: { id: roleId } });
       await this.audit.inTx(tx, who, { action: 'role.removed', target: `role:${roleId}`, detail: { name: role.name } });
       return { ok: true };
-    });
+    }).then(committed);
   }
 }

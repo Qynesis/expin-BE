@@ -1,4 +1,5 @@
 import type { Tx } from './prisma.service.js';
+import { deferBump } from './tx-finish.js';
 
 /**
  * Next business number: invoices, FO-12, IMP-007, DL-58, RT-3… (docs 04 §4.1).
@@ -13,10 +14,13 @@ export async function nextNo(tx: Tx, key: string): Promise<number> {
   return Number(rows[0].n);
 }
 
-/** Bump the books version: the app polls it to know something changed. */
-export async function bumpBooksVersion(tx: Tx): Promise<number> {
-  const c = await tx.company.update({ where: { id: 1 }, data: { booksVersion: { increment: 1 } }, select: { booksVersion: true } });
-  return c.booksVersion;
+/**
+ * Bump the books version: the app polls it to know something changed. Inside PrismaService.tx()
+ * the bump is held and sent with the audit rows just before COMMIT (tx-finish.ts).
+ */
+export async function bumpBooksVersion(tx: Tx): Promise<void> {
+  if (deferBump(tx)) return;
+  await tx.company.update({ where: { id: 1 }, data: { booksVersion: { increment: 1 } }, select: { id: true } });
 }
 
 /** Lock rows before changing them, always in id order so two commands queue instead of deadlocking. */

@@ -1,4 +1,5 @@
-import { Body, Controller, Get, HttpCode, Patch, Post, Req } from '@nestjs/common';
+import { Body, Controller, Delete, Get, HttpCode, Param, Patch, Post, Req } from '@nestjs/common';
+import { uuid } from '../../../common/validation.js';
 import { Throttle } from '@nestjs/throttler';
 import { requestIdOf, type AuthUser } from '../types/auth-context.js';
 import {
@@ -67,5 +68,17 @@ export class AuthController {
   async changeOwnPassword(@Ctx() who: AuthUser, @Body({ schema: ChangeOwnPasswordSchema }) dto: ChangeOwnPasswordDto) {
     await this.auth.changeOwnPassword(who, dto);
     return { ok: true };
+  }
+
+  /** Where this person is signed in: device, address, last use; `current` marks this device. */
+  @Get('me/sessions')
+  sessions(@Ctx() who: AuthUser) {
+    return this.auth.mySessions(who);
+  }
+
+  /** Sign out one other device (the current one uses POST /logout). */
+  @Delete('me/sessions/:id')
+  endSession(@Ctx() who: AuthUser, @Param('id', { schema: uuid }) id: string) {
+    return this.auth.endSession(who, id);
   }
 }

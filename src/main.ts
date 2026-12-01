@@ -19,6 +19,7 @@
  *   worker restarts and graceful shutdown             core/bootstrap/cluster.ts
  *   bad settings                                      core/config/env.ts (the server refuses to start)
  */
+import './core/bootstrap/timezone.js'; // first: "today" is the Dhaka day everywhere
 import cluster from 'node:cluster';
 import type { Logger } from 'pino';
 import { PortInUseError, startHttpServer } from './core/bootstrap/app.js';

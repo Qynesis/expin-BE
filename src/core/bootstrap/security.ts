@@ -16,7 +16,7 @@ import { requestIdFor } from '../logger/request-id.js';
  *   Permissions-Policy  camera, microphone, geolocation, payment … all off
  *   Cache-Control     no-store on every API answer (money and personal data); a route may override it
  *   CORS              only the app's own origins (CORS_ORIGINS); production refuses to start without it
- *   body limits       2 MB JSON, 5 MB on /files only, 100 KB forms – blocks large-payload attacks
+ *   body limits       2 MB JSON, 5 MB on /files, 30 MB on /books/restore, 100 KB forms – blocks large-payload attacks
  *   query parser      'simple': ?a[b]=1 stays a string, no nested objects or prototype tricks
  *   x-powered-by      off – the server does not say what it runs
  *   trust proxy       real client IPs behind a load balancer (for rate limits and logs)
@@ -73,6 +73,9 @@ export function applySecurity(app: NestExpressApplication, env: Env): void {
   // uploads (base64 JSON) get a bigger limit on their own route only; body-parser skips a body
   // that was already parsed, so the general limit below never sees these requests
   app.use(`/${env.API_PREFIX}/files`, express.json({ limit: env.FILES_BODY_LIMIT }));
+  app.use(`/${env.API_PREFIX}/books/restore`, express.json({ limit: env.RESTORE_BODY_LIMIT }));
+  // webhooks keep the exact bytes: WhatsApp signs the raw body (X-Hub-Signature-256)
+  app.use(`/${env.API_PREFIX}/hooks`, express.json({ limit: '1mb', verify: (req, _res, buf) => ((req as { rawBody?: Buffer }).rawBody = buf) }));
   app.useBodyParser('json', { limit: env.BODY_LIMIT });
   app.useBodyParser('urlencoded', { limit: '100kb', extended: false });
 

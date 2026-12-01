@@ -8,9 +8,11 @@ import { dummyHash, hashPassword, needsRehash, verifyPassword } from '../../../i
 import { PrismaService } from '../../../infra/prisma/prisma.service.js';
 import { canSee, isAdmin, isSuperadmin, levelsFor, parsePerms, parseSee } from '../../roles/domain/permissions.js';
 import type { AuthUser } from '../types/auth-context.js';
+import { forgetSignedInUsers } from './auth-cache.js';
 import type { ChangeOwnPasswordDto, LoginDto, UpdateOwnProfileDto } from '../dto/auth.dto.js';
 import { EmailOutboxService } from '../../email/services/email-outbox.service.js';
 import { SessionService, type ClientMeta } from './session.service.js';
+import { GRANTS } from '../../../common/access.js';
 
 const WRONG = 'Wrong email/phone or password.';
 
@@ -100,6 +102,26 @@ export class AuthService {
     await this.audit.record(who, { action: 'logout', target: `user:${who.userId}` });
   }
 
+  /** The person's own signed-in devices, newest use first ("Where you're signed in"). */
+  async mySessions(who: AuthUser) {
+    const rows = await this.prisma.session.findMany({
+      where: { userId: who.userId, expiresAt: { gt: new Date() } },
+      orderBy: { lastSeenAt: 'desc' },
+      select: { id: true, createdAt: true, lastSeenAt: true, expiresAt: true, ip: true, userAgent: true },
+    });
+    return { items: rows.map((r) => ({ ...r, current: r.id === who.sessionId })) };
+  }
+
+  /** Sign out one of the person's other devices. The current one uses POST /logout. */
+  async endSession(who: AuthUser, id: string) {
+    if (id === who.sessionId) throw DomainError.badRequest('This is the device you are using. Use Sign out instead.');
+    const s = await this.prisma.session.findUnique({ where: { id }, select: { userId: true } });
+    if (!s || s.userId !== who.userId) throw DomainError.notFound('That sign-in');
+    await this.sessions.revoke(id);
+    await this.audit.record(who, { action: 'session.ended', target: `user:${who.userId}` });
+    return { ok: true as const };
+  }
+
   /** "Sign out everywhere else". */
   logoutOthers(who: AuthUser): Promise<number> {
     return this.sessions.revokeUser(who.userId, who.sessionId);
@@ -123,6 +145,12 @@ export class AuthService {
       role: { id: user.role.id, key: user.role.key, name: user.role.name },
       isSuperadmin: isSuperadmin(role),
       isAdmin: isAdmin(role),
+      // saved records: what this person may correct (common/access.ts) – for the edit/delete buttons
+      grants: isSuperadmin(role) ? [...GRANTS] : isAdmin(role) ? GRANTS.filter((g) => (user.grants ?? []).includes(g)) : [],
+      records: {
+        edit: isSuperadmin(role) || (isAdmin(role) && (user.grants ?? []).includes('records.edit')),
+        delete: isSuperadmin(role) || (isAdmin(role) && (user.grants ?? []).includes('records.delete')),
+      },
       see: { cost: canSee(role, 'cost'), profit: canSee(role, 'profit') },
       access: levelsFor(role, user.employeeId),
     };
@@ -139,6 +167,7 @@ export class AuthService {
       await this.audit.inTx(tx, who, { action: 'profile.updated.self', target: `user:${who.userId}`, detail: { fields: Object.keys(dto) } });
       return u;
     });
+    forgetSignedInUsers(); // the name on every cached sign-in of this person
     return this.profile(user);
   }
 

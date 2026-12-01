@@ -17,7 +17,12 @@ export interface AuthUser {
   /** May this role see costs / profit (docs 04 §4.20). Read with canSee(). */
   see: See;
   employeeId: string | null;
+  /** Extra rights the Superadmin gave this admin (common/access.ts GRANTS). Empty or missing: none. */
+  grants?: readonly string[];
 }
+
+/** The background jobs' actor (jobs.service.ts): not a row in User; audited as actorType 'system'. */
+export const SYSTEM_USER_ID = '00000000-0000-4000-8000-00000000005e';
 
 /** The request id pino-http gave the request (a string), or '' – never "[object Object]". */
 export const requestIdOf = (id: unknown): string => (typeof id === 'string' || typeof id === 'number' ? String(id) : '');

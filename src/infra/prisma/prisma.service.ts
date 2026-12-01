@@ -3,6 +3,7 @@ import { Prisma, PrismaClient } from '@prisma/client';
 import { loadEnv } from '../../core/config/env.js';
 import { withPoolSettings } from './pool-url.js';
 import { sqlStateOf } from './prisma-errors.js';
+import { flushFinish, openFinish } from './tx-finish.js';
 
 /** A transaction client, handed to service code inside prisma.tx(). */
 export type Tx = Prisma.TransactionClient;
@@ -30,11 +31,13 @@ export class PrismaService
 {
   private readonly logger = new Logger('Prisma');
   private readonly txTimeout: number;
+  /** false until start-up confirms it, so the safe explicit form is used when unsure. */
+  private defaultIsReadCommitted = false;
 
   constructor() {
     const env = loadEnv();
     super({
-      datasourceUrl: withPoolSettings(env.DATABASE_URL, env.DB_POOL_SIZE),
+      datasourceUrl: withPoolSettings(env.DATABASE_URL, env.DB_POOL_SIZE, env.DB_PGBOUNCER_MODE),
       log: [
         { emit: 'event', level: 'query' },
         { emit: 'event', level: 'warn' },
@@ -57,6 +60,8 @@ export class PrismaService
   async onModuleInit(): Promise<void> {
     try {
       await this.$connect();
+      const [row] = await this.$queryRaw<{ iso: string }[]>`SELECT current_setting('default_transaction_isolation') AS iso`;
+      this.defaultIsReadCommitted = row?.iso === 'read committed';
     } catch (err) {
       this.logger.error({ err }, 'Database not reachable at startup – will retry on first query');
     }
@@ -66,15 +71,30 @@ export class PrismaService
     await this.$disconnect();
   }
 
-  /** Run `fn` in one transaction. Retries twice on deadlock / write conflict. */
+  /**
+   * Run `fn` in one transaction (READ COMMITTED). Retries twice on deadlock / write conflict.
+   *
+   * Postgres already runs READ COMMITTED by default, so the isolation level is only sent when the
+   * server says otherwise (checked once at start-up): naming it costs one extra round trip per
+   * change. The books-version bump and the audit rows go out as one statement before COMMIT
+   * (tx-finish.ts).
+   */
   async tx<T>(fn: (tx: Tx) => Promise<T>, opts: { timeout?: number } = {}): Promise<T> {
     for (let attempt = 1; ; attempt++) {
       try {
-        return await this.$transaction(fn, {
-          isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
-          timeout: opts.timeout ?? this.txTimeout,
-          maxWait: 5_000,
-        });
+        return await this.$transaction(
+          async (tx) => {
+            openFinish(tx);
+            const out = await fn(tx);
+            await flushFinish(tx);
+            return out;
+          },
+          {
+            ...(this.defaultIsReadCommitted ? {} : { isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted }),
+            timeout: opts.timeout ?? this.txTimeout,
+            maxWait: 5_000,
+          },
+        );
       } catch (err) {
         if (attempt >= 3 || !isRetryableTxError(err)) throw err;
         const { code } = err as Prisma.PrismaClientKnownRequestError;

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { email, name, password, phone, uuid } from '../../../common/validation.js';
+import { GRANTS } from '../../../common/access.js';
 
 /** '' and null from a form mean "not given". */
 const blankToUndef = (v: unknown) => (v === '' || v === null ? undefined : v);
@@ -50,3 +51,7 @@ export const UserListQuery = z.object({
   roleId: uuid.optional(),
 });
 export type UserListQueryDto = z.infer<typeof UserListQuery>;
+
+/** PUT /admins/:id/grants – the whole list; [] removes every right. */
+export const GrantsSchema = z.object({ grants: z.array(z.enum(GRANTS)).max(GRANTS.length) });
+export type GrantsDto = z.infer<typeof GrantsSchema>;

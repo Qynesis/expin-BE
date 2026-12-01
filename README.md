@@ -1,7 +1,10 @@
 # exin-be — Star Bangla Trading API
 
 NestJS 12 · PostgreSQL 16 · Prisma 6 · Cloudinary. **One company, many roles.**
-Business rules follow the app repo's `docs/backend/01–08`; this README is how the code is laid out.
+Business rules follow the app repo's `docs/backend/01–12`; this README is how the code is laid out.
+The backend developers' guide is [docs/backend-development.md](docs/backend-development.md): which backend code serves each
+screen, the building blocks, the books checklist and the working routine. The app developers' guide is
+[docs/frontend-integration.md](docs/frontend-integration.md).
 
 ## Folder layout
 
@@ -31,6 +34,8 @@ src/
     crypto/              password hashing (scrypt), tokens
     audit/               who did what
   common/                small pure helpers: money, dates, phone/email, zod pieces, paging
+  shared/                GENERATED copy of exin-app/shared (domain rules + calc, courier, messaging,
+                         assistant tools) – `npm run sync:shared`; never edit here
   modules/<area>/        one folder per business area, always the same shape:
     <area>.module.ts       wires the parts together (the only file at the top)
     controllers/           HTTP only: route, access decorator, @Body({ schema }) → calls a service
@@ -61,6 +66,15 @@ modules/
   logistics/  controllers/logistics · services/logistics · dto/logistics          (transport, courier parcels, message log)
   people/     controllers/people · services/staff, presence · dto/people         (employees, payroll, attendance, leave, reports, my-work)
   finance/    controllers/finance · services/money, capital, reports · domain/finance-calc (+spec) · dto/finance
+  settings/   controllers/settings · services/settings · dto/settings            (custom fields, account heads, courier/messaging settings)
+  books/      books.service (tables → the app's Db, cached) · books-sql · books-projection · books-mask · present (+spec)
+  home/       controllers/home · services/home                                    (the whole home screen in one call)
+  insights/   controllers/insights · services/insights · dto/insights            (Business insights: 5 tabs + forecast)
+  notifications/ controllers/notifications · services/notifications · dto       (the bell, read state per person)
+  views/      controllers/views · services/views · dto/views                     (read-only screens: warehouse, products, transport, trade, reports, people)
+  samples/    controllers/samples · services/samples                             (sample delivery and courier data)
+  integrations/ controllers/integrations · services/integration-keys, courier, messaging · dto   (Steadfast/Pathao/RedX, WhatsApp/SMS, encrypted keys)
+  assistant/  controllers/assistant · services/assistant · dto/assistant          ("Ask": Claude or the built-in answerer)
 ```
 
 Where to make a change:
@@ -73,6 +87,31 @@ Where to make a change:
 | change a calculation or a permission rule | `domain/` (and its `.spec.ts`) |
 | add a new area | copy the folder shape of `expenses/`, then add its module to `app.module.ts` |
 
+### Two kinds of code: writes and read-outs
+
+- **Writes** (every change) live in the area's `services/`: one `prisma.tx()` per change, rows locked
+  in id order, `DomainError` for refusals, `bumpBooksVersion(tx)` and an audit entry at the end.
+- **Read-outs that the app works out from its books** (dashboard, insights, notifications, warehouse
+  log, chart of accounts, forecast…) do **not** re-implement the maths. `BooksService.get()` builds
+  the app's own `Db` from the tables in one SQL round trip (cached until the books change) and the
+  service calls the app's function from `src/shared/domain/calc`. The numbers therefore always match
+  the app. `present(result, who)` removes cost/profit figures the role may not see.
+- `GET /books` gives the app the same books, masked per role (`books/books-mask.ts`).
+
+### Adding a feature – the recipe
+
+1. **A new figure or screen read-out**: if the app has (or gets) a calc function for it, add a method to
+   `modules/views/services/views.service.ts` (`requireLevel` → `books.get()` → calc → `present`) and a
+   route in `views.controller.ts`. Nothing else.
+2. **A new change people can make**: add a zod schema in the area's `dto/`, a method in its service
+   (transaction, rules, `moveStock`/`moveStockMany` for stock, `bumpBooksVersion`, audit), and a
+   route in its controller with `@Access(page, 'edit')` or a `requireLevel` call.
+3. **A new table or column**: edit `prisma/schema.prisma`, `npx prisma migrate dev --create-only`, read
+   the SQL, then `npx prisma migrate deploy`. If the app's books have it, map it in
+   `books/books-sql.ts` (table list) and `books/books-projection.ts`.
+4. **A rule that also lives in the app**: change it in exin-app's `shared/`, run `npm run sync:shared`.
+5. Tests: pure rules get a `*.spec.ts` next to them; `npm test`, `npm run typecheck`, `npm run lint`.
+
 ### Rules every module follows
 
 1. **Controllers hold no logic.** Validate with `@Body({ schema })`, call the service, return.
@@ -83,7 +122,9 @@ Where to make a change:
    everything else; never return error objects.
 5. **Money is `Decimal`.** Use `d()`, `round2()`, `sumD()` from `common/money.ts`. Never `Float`.
 6. **Changing stock = lock rows (`lockProducts`), write a `StockMove`, update `Product.stock`,
-   bump the books version, write the audit row – in one transaction.**
+   bump the books version, write the audit row – in one transaction.** Inside `prisma.tx()` the
+   version bump and the audit rows are held and sent as one statement just before COMMIT
+   (`infra/prisma/tx-finish.ts`): one round trip instead of two.
 7. **Pure calculations get their own file and a `.spec.ts`**, matching the app's `shared/domain`.
 
 New area: copy the `expenses/` folder shape, then add its module to `app.module.ts`.
@@ -109,10 +150,11 @@ New area: copy the `expenses/` folder shape, then add its module to `app.module.
 | | Route |
 |---|---|
 | Public | `GET health/live` · `GET health/ready` · `GET status` · `POST login { login, password }` |
-| Signed in | `GET me` · `POST logout` · `POST logout-others` · `POST me/password` · `GET company` |
-| Superadmin | `GET/POST admins` · `PATCH me` (own name, email, phone) |
+| Signed in | `GET me` · `POST logout` · `POST logout-others` · `POST me/password` · `GET company` · `GET me/sessions` · `DELETE me/sessions/:id` (sign out one other device) |
+| Superadmin | `GET/POST admins` · `PUT admins/:id/grants` (`records.edit` / `records.delete` for an admin) · `PATCH me` (own name, email, phone) |
+| Superadmin, or an admin with the grant | correct saved records (`modules/corrections`, reason required, audited): `PATCH`/`DELETE` `collections` · `supplier-payments` · `factory-payments` · `factory-bills` · `expenses` · `advances` · `payroll/runs` `/:id`; `PATCH tax/payments/:id` · `PATCH account-transfers/:id`; `DELETE returns/:id` · `stock/adjustments/:id` · `productions/:id` (stock put back); `DELETE invoices/:id` on a final bill with nothing on it |
 | Email (admins) | `GET emails` (log) · `POST emails/test` · `POST emails/:id/retry` |
-| Admin | `users` (list, create, edit, `/:id/password`, `/:id/hold`, `/:id/release`, `/:id/unlock`, delete) · `roles` (+ `roles/pages`) · `PATCH company` |
+| Admin | `POST invoices/:id/approve` · `POST invoices/:id/decline` (bills sent for approval; only admins make a bill final – docs 11) · `users` (list, create, edit, `/:id/password`, `/:id/hold`, `/:id/release`, `/:id/unlock`, delete) · `roles` (+ `roles/pages`) · `PATCH company` · `GET audit` (+ `audit/actions`) · `GET jobs` · `POST jobs/:name/run` (background jobs: courier poll, stock check, clean-up, reminders; on with `JOBS_ENABLED`) · `POST/DELETE company/logo` (PNG/JPEG/WebP ≤ 512 KB; served public at `GET company/logo/:id`, cached) |
 | Files (point 8) | `POST files` · `GET files?id=` · `GET files/:id/download` · `GET files/:id/link` · `DELETE files?id=` · `POST attachments/attach` · `POST attachments/detach` |
 | Products | `products` (+ `/:id/stock-moves`, `/archive`, `/restore`) · `POST stock/adjust` · `categories` |
 | Barcodes (point 7) | `POST scan` · `GET scans` · `POST barcodes/new` · `POST barcodes/labels` |
@@ -126,13 +168,36 @@ New area: copy the `expenses/` folder shape, then add its module to `app.module.
 | Transport, courier | `vehicles` (+ `/stats`) · `transport/alerts` · `trips` (+ `/status`) · `transport/costs` · `parcels` (+ `/status`) · `messages` |
 | People | `employees` (+ `/status`, `/history`) · `advances` · `payroll` (+ `/runs`) · `workplaces` · `staff-transfers` · `attendance` (+ `/register`, `/day`, `/check`) · `leave` (+ `/decide`, `/balance`, `/quota`) · `work-reports` · `my-work` · `sales-targets` |
 | Money | `cashbook` (+ `/entries`, `/accounts`, `/opening`) · `account-transfers` · `tax` (+ `/rates`, `/settings`, `/country`, `/payments`, `/vat-report`) · `change-notes` · `products/cost-change` · `fixed-assets` (+ depreciation, dispose) · `investors` · `investor-money` · `profit-distributions` |
-| Reports | `dashboard` · `reports/pnl` · `reports/pnl-months` · `reports/sales` · `reports/payables` |
+| Reports | `dashboard` · `reports/pnl` · `reports/pnl-months` · `reports/sales` · `reports/payables` (suppliers, factory orders, transporters) · `reports/chart-of-accounts` · `reports/sales-overview` · `reports/profit-months` |
+| Books | `books?v=` (the app's books, masked per role) · `books/version` · `export/books` (admin backup) · `books/restore?dryRun=&confirm=replace` (Superadmin: a backup replaces every record in one transaction, checked figure by figure against the file; any difference rolls back; emptying or halving the books needs `confirm=replace`) · `books/restore/last` · `books/restore/undo` (the books as they were before the last restore) |
+| Home | `home` (every tile and panel of the home screen) |
+| Insights | `insights/overview` · `/decisions` · `/products` (+ `/:id/months`) · `/dealers` (+ `/:id/months`) · `/cash` · `/suppliers` · `/trade` · `/forecast` |
+| Alerts | `notifications` (+ `/count`, `/read`, `/unread`, `/read-all`) |
+| Screens | `warehouse/overview` · `/inbound` · `/expected` · `/sources` (+ `/:kind/:id/stock`) · `stock/overview` · `products/:id/details` · `transport/overview` · `/transporters` · `/fleet` · `trade/overview` · `employees/:id/profile` · `workplaces/overview` · `staff` · `people/overview` · `leave/overview` · `attendance/month` · `deliveries/overview?days=` · `courier/overview` · `parcels/:id` · `cashbook/dues` · `raw-materials/overview` · `fixed-assets/overview` (+ `/:id/schedule`) · `capital/overview` · `capital/split` · `investors/:id/statement` · `customs/overview` |
+| Samples | `samples` · `samples/deliveries` (POST load, DELETE remove) · `samples/parcels` |
+| Courier, SMS | `courier/keys` (admin) · `courier/book` · `/status` · `/track` · `/areas` · `/balance` · `/test` · `parcels/:id/refresh` · `messages/keys` (admin) · `messages/send` |
+| Assistant | `assistant` · `assistant/chat` |
 
 Every change accepts an `Idempotency-Key` header: a retried request gets the first answer back instead of running twice (24 hours, per signed-in person).
 
 Errors are always `{ "error": "Message for people", "code": "DUPLICATE", "requestId": "…", "retryable": false }`.
 `code` is stable (see `src/common/errors/error-codes.ts` and the integration guide §6); `retryable: true`
 means the same request with the same `Idempotency-Key` may be sent again safely.
+
+## Performance rules
+
+Every database round trip costs ~0.25 s while the database is in us-east-2, so the code counts
+round trips, not milliseconds:
+
+- **No `pgbouncer=true`.** Neon's pooler keeps prepared statements; pgbouncer mode wrapped every query
+  in BEGIN/DEALLOCATE/COMMIT (~5 round trips). `DB_PGBOUNCER_MODE=1` only for an old PgBouncer.
+- **`relationJoins` is on.** `include` loads all relations in one query.
+- **Sign-ins are cached** for `AUTH_CACHE_TTL_MS` (15 s). Any user, role or session change clears the cache.
+- **Independent reads go in one `Promise.all`.** Never `await` inside a loop over rows; load what every
+  row needs once (see `TradeService.list`, `DealersService.ledgers`).
+- **Many-line stock changes use `moveStockMany`** (2 queries for any number of lines). Many-row
+  upserts use one `INSERT … ON CONFLICT` (see `upsertDays`).
+- **Month-by-month work uses `mapLimit(items, 3, fn)`**, so one request cannot take the whole pool.
 
 ## Setup
 

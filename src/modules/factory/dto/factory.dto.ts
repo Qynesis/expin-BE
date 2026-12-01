@@ -5,7 +5,14 @@ import { isoDate, name, nonNegativeMoney, note, positiveMoney, positiveQty, qty,
 const opt = (max: number) => z.string().trim().max(max).optional().transform((v) => (v ? v : null));
 const blankToUndef = (v: unknown) => (v === '' || v === null ? undefined : v);
 const optDate = z.preprocess(blankToUndef, isoDate.optional());
-const TYPE = z.enum(['material_supplied', 'direct']);
+/** The app's books number the types (1 = materials supplied, 2 = direct); both spellings are taken. */
+const TYPE_NO: Record<string, string> = { '1': 'material_supplied', '2': 'direct' };
+const TYPE = z.preprocess(
+  (v) => (typeof v === 'number' || typeof v === 'string' ? (TYPE_NO[String(v).trim()] ?? v) : v),
+  z.enum(['material_supplied', 'direct'], { error: 'Choose the order type: 1 (raw material supplied) or 2 (direct)' }),
+);
+/** An estimate by its database id or by its number (EST-101), as the books show it. */
+const estimateRef = z.preprocess(blankToUndef, z.string().trim().min(1).max(60).optional());
 const Material = z.object({ productId: uuid, qty: positiveQty });
 
 export const FactorySchema = z.object({
@@ -54,9 +61,9 @@ export const OrderSchema = z
     /** type material_supplied: what we hand over (leaves our stock now). */
     materials: z.array(z.object({ productId: uuid, given: positiveQty })).max(50).default([]),
     custom: z.record(z.string(), z.union([z.string().max(500), z.number(), z.boolean(), z.null()])).default({}),
-    estimateId: z.preprocess(blankToUndef, uuid.optional()),
+    estimateId: estimateRef,
   })
-  .refine((o) => !o.expected || o.expected >= o.placed, { message: 'Expected cannot be before the order date', path: ['expected'] })
+  .refine((o) => !o.expected || o.expected >= o.placed, { message: 'Pick a date on or after the order date (today), or leave it empty', path: ['expected'] })
   .refine((o) => o.type === 'material_supplied' || o.materials.length === 0, { message: 'Only a "materials supplied" order hands over materials', path: ['materials'] });
 export type OrderDto = z.infer<typeof OrderSchema>;
 

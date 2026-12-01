@@ -110,6 +110,12 @@ export class FactoryController {
     return this.svc.placeOrder(who, dto);
   }
 
+  /** Only an order nothing came of yet (no receipt, bill or settlement): materials back to stock, advance removed. */
+  @Delete('factory-orders/:id')
+  removeOrder(@Ctx() who: AuthUser, @Param('id', { schema: uuid }) id: string) {
+    return this.svc.removeOrder(who, id);
+  }
+
   @Post('factory-orders/:id/amend')
   @HttpCode(200)
   amend(@Ctx() who: AuthUser, @Param('id', { schema: uuid }) id: string, @Body({ schema: AmendSchema }) dto: AmendDto) {

@@ -42,6 +42,15 @@ const Tax = z.object({
   inclusive: z.boolean().default(false),
 });
 
+/** A cost the company carries on the sale – office copy only, posted as an expense when the bill is final. */
+export const OFFICE_COST_KINDS = ['transport', 'cod', 'loading', 'packing', 'other'] as const;
+const OfficeCost = z.object({
+  kind: z.enum(OFFICE_COST_KINDS),
+  label: z.string().trim().max(200, 'At most 200 characters').default(''),
+  amount: z.number({ message: 'Each company cost needs an amount above zero.' }).refine((n) => n > 0, 'Each company cost needs an amount above zero.').refine((n) => Math.abs(n) <= 1e11, 'Too large'),
+  method: z.string().trim().min(1, 'Say how each company cost is paid (Cash, Bank, bKash, Courier deduction…).').max(40),
+});
+
 export const InvoiceSchema = z.object({
   dealerId: uuid,
   date: isoDate,
@@ -53,8 +62,13 @@ export const InvoiceSchema = z.object({
   method: z.string().trim().max(40).default('Cash'),
   lines: z.array(Line).min(1, 'Add at least one item').max(300),
   taxes: z.array(Tax).max(10).default([]),
-  /** false: save a draft (no number). true: make the final bill. */
+  /** false: save a draft (no number). true: make the final bill – admins only (others send it for approval). */
   final: z.boolean().default(false),
+  /** Send for approval: status pending until an admin approves or declines it. */
+  submit: z.boolean().default(false),
+  /** Office copy only. */
+  officeNote: z.string().trim().max(1000, 'At most 1000 characters').default(''),
+  officeCosts: z.array(OfficeCost).max(20, 'At most 20 company costs').default([]),
   /** With final: the goods were handed over with the bill (a pickup delivery for every line). */
   deliverNow: z.boolean().default(false),
   quoteId: optUuid,
@@ -64,7 +78,9 @@ export type InvoiceDto = z.infer<typeof InvoiceSchema>;
 export const InvoiceListQuery = z.object({
   ...pageFields,
   ...dateRange,
-  status: z.enum(['draft', 'final']).optional(),
+  status: z.enum(['draft', 'pending', 'declined', 'final']).optional(),
+  /** only bills I sent for approval */
+  mine: boolQuery.optional(),
   dealerId: uuid.optional(),
   soldById: uuid.optional(),
   /** still has goods to deliver */
@@ -72,6 +88,13 @@ export const InvoiceListQuery = z.object({
   sample: boolQuery.optional(),
 });
 export type InvoiceListQueryDto = z.infer<typeof InvoiceListQuery>;
+
+export const ApproveSchema = z.object({ date: isoDate, note: z.string().trim().max(500, 'At most 500 characters').default('') });
+export type ApproveDto = z.infer<typeof ApproveSchema>;
+export const DeclineSchema = z.object({
+  reason: z.string({ message: 'Write why the bill is declined (at least 3 characters).' }).trim().min(3, 'Write why the bill is declined (at least 3 characters).').max(500, 'At most 500 characters'),
+});
+export type DeclineDto = z.infer<typeof DeclineSchema>;
 
 // ------------------------------------------------------------------ quotes
 export const QuoteSchema = z.object({

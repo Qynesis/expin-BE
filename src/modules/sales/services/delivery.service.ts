@@ -17,7 +17,7 @@ import { skipTake, toPage } from '../../../common/pagination.js';
 import { AuditService } from '../../../infra/audit/audit.service.js';
 import { bumpBooksVersion, lockProducts, nextNo } from '../../../infra/prisma/counters.js';
 import { PrismaService, type Tx } from '../../../infra/prisma/prisma.service.js';
-import { moveStock } from '../../../infra/prisma/stock.js';
+import { moveStockMany } from '../../../infra/prisma/stock.js';
 import type { AuthUser } from '../../auth/types/auth-context.js';
 import type { CloseRemainderDto, DeliveryDto, DeliveryListQueryDto, ReturnDto, ReturnListQueryDto } from '../dto/sales.dto.js';
 
@@ -100,9 +100,7 @@ export class DeliveryService {
     });
     // sample bills only show how delivery works; they never touch real stock
     if (!p.cancelled && !inv.sample) {
-      for (const l of lines) {
-        await moveStock(tx, { productId: l.productId, qty: l.qty.negated(), kind: 'delivery', date: p.date, refType: 'Delivery', refId: dl.id, refNo: `${no} · ${inv.no}`, unitCost: products.get(l.productId)!.cost, by: who.userId });
-      }
+      await moveStockMany(tx, lines.map((l) => ({ productId: l.productId, qty: l.qty.negated(), kind: 'delivery' as const, date: p.date, refType: 'Delivery', refId: dl.id, refNo: `${no} · ${inv.no}`, unitCost: products.get(l.productId)!.cost, by: who.userId })));
     }
     return dl;
   }
@@ -147,9 +145,7 @@ export class DeliveryService {
         }
         await lockProducts(tx, x.lines.map((l) => l.productId));
         if (!x.invoice.sample) {
-          for (const l of x.lines) {
-            await moveStock(tx, { productId: l.productId, qty: l.qty, kind: 'delivery_undo', date: x.date, refType: 'Delivery', refId: x.id, refNo: `undo ${x.no}`, by: who.userId });
-          }
+          await moveStockMany(tx, x.lines.map((l) => ({ productId: l.productId, qty: l.qty, kind: 'delivery_undo' as const, date: x.date, refType: 'Delivery', refId: x.id, refNo: `undo ${x.no}`, by: who.userId })));
         }
       }
       await tx.delivery.delete({ where: { id } });
@@ -260,7 +256,7 @@ export class DeliveryService {
         include: { lines: true },
       });
       if (dto.condition === 'restock' && !inv.sample) {
-        for (const l of lines) await moveStock(tx, { productId: l.productId, qty: l.qty, kind: 'return_in', date, refType: 'SalesReturn', refId: r.id, refNo: `${no} · ${inv.no}`, by: who.userId });
+        await moveStockMany(tx, lines.map((l) => ({ productId: l.productId, qty: l.qty, kind: 'return_in' as const, date, refType: 'SalesReturn', refId: r.id, refNo: `${no} · ${inv.no}`, by: who.userId })));
       }
       await bumpBooksVersion(tx);
       await this.audit.inTx(tx, who, { action: 'return.recorded', target: `return:${r.id}`, detail: { no, invoiceId: inv.id, credit: dto.credit } });

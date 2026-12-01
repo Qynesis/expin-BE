@@ -13,9 +13,14 @@ describe('withPoolSettings', () => {
     expect(u.searchParams.has('pgbouncer')).toBe(false);
   });
 
-  it('Neon pooled address: adds pgbouncer=true and keeps sslmode and channel binding', () => {
+  it('Neon pooled address: keeps prepared statements (no pgbouncer flag) unless asked', () => {
+    expect(new URL(withPoolSettings(NEON_POOLED, 5)).searchParams.has('pgbouncer')).toBe(false);
+    expect(new URL(withPoolSettings(NEON_POOLED, 5, true)).searchParams.get('pgbouncer')).toBe('true');
+    expect(new URL(withPoolSettings(NEON_DIRECT, 5, true)).searchParams.has('pgbouncer')).toBe(false);
+  });
+
+  it('Neon pooled address: keeps sslmode and channel binding', () => {
     const u = new URL(withPoolSettings(NEON_POOLED, 5));
-    expect(u.searchParams.get('pgbouncer')).toBe('true');
     expect(u.searchParams.get('sslmode')).toBe('require');
     expect(u.searchParams.get('channel_binding')).toBe('require');
     expect(u.searchParams.get('connection_limit')).toBe('5');

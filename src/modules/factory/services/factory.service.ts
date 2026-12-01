@@ -14,7 +14,7 @@ import { skipTake, toPage } from '../../../common/pagination.js';
 import { AuditService } from '../../../infra/audit/audit.service.js';
 import { bumpBooksVersion, lockProducts, nextNo } from '../../../infra/prisma/counters.js';
 import { PrismaService, type Tx } from '../../../infra/prisma/prisma.service.js';
-import { moveStock } from '../../../infra/prisma/stock.js';
+import { moveStock, moveStockMany } from '../../../infra/prisma/stock.js';
 import type { AuthUser } from '../../auth/types/auth-context.js';
 import { SitesService } from '../../purchasing/services/sites.service.js';
 import { costAfterLot, orderCalc, productionCost } from '../domain/factory-calc.js';
@@ -36,6 +36,8 @@ const ORDER_INCLUDE = {
   estimate: { select: { id: true, no: true } },
 } satisfies Prisma.FactoryOrderInclude;
 type OrderFull = Prisma.FactoryOrderGetPayload<{ include: typeof ORDER_INCLUDE }>;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 @Injectable()
 export class FactoryService {
@@ -139,6 +141,49 @@ export class FactoryService {
       await bumpBooksVersion(tx);
       await this.audit.inTx(tx, who, { action: archived ? 'factory.archived' : 'factory.restored', target: `factory:${id}` });
       return f;
+    });
+  }
+
+  /**
+   * Delete a factory order nothing came of yet (exin-app docs/backend/12-deletes.md): no goods
+   * received, no factory bill, no material taken back or written off. In one transaction the
+   * materials handed over come back into stock, the order's payments (the advance) are removed and
+   * leave the cashbook, the estimate it came from goes back to approved, and linked trips and
+   * transport costs are unlinked.
+   */
+  removeOrder(who: AuthUser, id: string) {
+    requireLevel(who, PAGE, 'edit');
+    return this.prisma.tx(async (tx) => {
+      await this.lockOrder(tx, id);
+      const o = await tx.factoryOrder.findUnique({
+        where: { id },
+        select: { no: true, estimateId: true, _count: { select: { receipts: true, bills: true, settlements: true, payments: true } } },
+      });
+      if (!o) throw DomainError.notFound('That factory order');
+      if (o._count.receipts) throw DomainError.conflict(`${o.no} has goods received. It cannot be deleted; use Change order to stop waiting for the rest.`);
+      if (o._count.bills) throw DomainError.conflict(`${o.no} has a factory bill. It cannot be deleted; correct the bill under Correct records first.`);
+      if (o._count.settlements) throw DomainError.conflict(`${o.no} has material taken back or written off. It cannot be deleted.`);
+
+      // the materials handed over come back: each stock move of the order put back, same item, warehouse and date
+      const moves = await tx.stockMove.findMany({ where: { refType: 'FactoryOrder', refId: id } });
+      if (moves.length) await lockProducts(tx, moves.map((m) => m.productId));
+      const stockMoves = await moveStockMany(tx, moves.map((m) => ({
+        productId: m.productId, qty: m.qty.neg(), kind: m.kind, date: m.date, refType: 'FactoryOrder', refId: id,
+        refNo: `${o.no} deleted`.slice(0, 60), unitCost: m.unitCost, siteId: m.siteId, by: who.userId,
+      })));
+      const paid = await tx.factoryPayment.aggregate({ where: { orderId: id }, _sum: { amount: true } });
+      const removedPayments = o._count.payments;
+      await tx.trip.updateMany({ where: { factoryOrderId: id }, data: { factoryOrderId: null } });
+      await tx.expense.updateMany({ where: { factoryOrderId: id }, data: { factoryOrderId: null } });
+      // payments, materials and amendments go with the order (cascade)
+      await tx.factoryOrder.delete({ where: { id } });
+      if (o.estimateId) await tx.factoryEstimate.update({ where: { id: o.estimateId }, data: { status: 'approved' } });
+      await bumpBooksVersion(tx);
+      await this.audit.inTx(tx, who, {
+        action: 'factory_order.removed', target: `factoryOrder:${id}`,
+        detail: { no: o.no, stockMoves, removedPayments, paidBack: (paid._sum.amount ?? d(0)).toString(), estimateId: o.estimateId },
+      });
+      return { ok: true as const, stockMoves, removedPayments };
     });
   }
 
@@ -262,25 +307,26 @@ export class FactoryService {
     const placed = pastDay(dto.placed, 'The order date');
     return this.prisma.tx(async (tx) => {
       await this.assertParties(tx, dto.factoryId, [dto.productId, ...dto.materials.map((m) => m.productId)]);
+      let estimateId: string | null = null;
       if (dto.estimateId) {
-        const e = await tx.factoryEstimate.findUnique({ where: { id: dto.estimateId }, select: { status: true, factoryId: true } });
-        if (!e || e.factoryId !== dto.factoryId) throw DomainError.badRequest('That estimate is not from this factory.');
-        if (e.status !== 'approved') throw DomainError.badRequest(e.status === 'ordered' ? 'That estimate is already an order.' : 'Only an approved estimate can become an order.');
+        const e = await tx.factoryEstimate.findFirst({ where: UUID_RE.test(dto.estimateId) ? { id: dto.estimateId } : { no: dto.estimateId }, select: { id: true, status: true, factoryId: true } });
+        if (!e) throw DomainError.badRequest(`Estimate ${dto.estimateId} was not found.`, { field: 'estimateId' });
+        if (e.factoryId !== dto.factoryId) throw DomainError.badRequest('That estimate is not from this factory.', { field: 'estimateId' });
+        if (e.status !== 'approved') throw DomainError.badRequest(e.status === 'ordered' ? 'That estimate is already an order.' : 'Only an approved estimate can become an order.', { field: 'estimateId' });
+        estimateId = e.id;
       }
       if (dto.materials.length) await lockProducts(tx, dto.materials.map((m) => m.productId));
       const no = docNo('FO', await nextNo(tx, 'fo'));
       const o = await tx.factoryOrder.create({
         data: {
           no, factoryId: dto.factoryId, type: dto.type as FactoryOrderType, productId: dto.productId, qty: round3(dto.qty), rate: round2(dto.rate),
-          placed, expected: dto.expected ? toDbDate(dto.expected) : null, estimateId: dto.estimateId ?? null, custom: dto.custom as Prisma.InputJsonValue,
+          placed, expected: dto.expected ? toDbDate(dto.expected) : null, estimateId, custom: dto.custom as Prisma.InputJsonValue,
           materials: { create: dto.materials.map((m) => ({ productId: m.productId, given: round3(m.given) })) },
           ...(dto.advance > 0 ? { payments: { create: [{ date: placed, amount: round2(dto.advance), method: dto.method, note: `Advance for ${no}` }] } } : {}),
         },
       });
-      for (const m of dto.materials) {
-        await moveStock(tx, { productId: m.productId, qty: -m.given, kind: 'factory_material_out', date: placed, refType: 'FactoryOrder', refId: o.id, refNo: no, by: who.userId });
-      }
-      if (dto.estimateId) await tx.factoryEstimate.update({ where: { id: dto.estimateId }, data: { status: 'ordered' } });
+      await moveStockMany(tx, dto.materials.map((m) => ({ productId: m.productId, qty: -m.given, kind: 'factory_material_out' as const, date: placed, refType: 'FactoryOrder', refId: o.id, refNo: no, by: who.userId })));
+      if (estimateId) await tx.factoryEstimate.update({ where: { id: estimateId }, data: { status: 'ordered' } });
       await bumpBooksVersion(tx);
       await this.audit.inTx(tx, who, { action: 'factory_order.placed', target: `factoryOrder:${o.id}`, detail: { no } });
       return this.shapeOrder(who, await this.loadOrder(tx, o.id));
@@ -397,10 +443,10 @@ export class FactoryService {
         data: { date, productId: dto.productId, qty: round3(dto.qty), extraCost: round2(dto.extraCost), note: dto.note, materials: { create: dto.materials.map((m) => ({ productId: m.productId, qty: round3(m.given) })) } },
         include: { materials: true },
       });
-      for (const m of dto.materials) {
-        await moveStock(tx, { productId: m.productId, qty: -m.given, kind: 'production_material_out', date, refType: 'Production', refId: prod.id, refNo: products.get(dto.productId)!.name, unitCost: products.get(m.productId)!.cost, by: who.userId });
-      }
-      await moveStock(tx, { productId: dto.productId, qty: dto.qty, kind: 'production_in', date, refType: 'Production', refId: prod.id, refNo: 'Workshop', unitCost: cost, by: who.userId });
+      await moveStockMany(tx, [
+        ...dto.materials.map((m) => ({ productId: m.productId, qty: -m.given, kind: 'production_material_out' as const, date, refType: 'Production', refId: prod.id, refNo: products.get(dto.productId)!.name, unitCost: products.get(m.productId)!.cost, by: who.userId })),
+        { productId: dto.productId, qty: dto.qty, kind: 'production_in' as const, date, refType: 'Production', refId: prod.id, refNo: 'Workshop', unitCost: cost, by: who.userId },
+      ]);
       await tx.product.update({ where: { id: dto.productId }, data: { cost } });
       await bumpBooksVersion(tx);
       await this.audit.inTx(tx, who, { action: 'production.recorded', target: `production:${prod.id}` });

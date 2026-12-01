@@ -47,6 +47,8 @@ export const envSchema = z.object({
   BODY_LIMIT: z.string().default('2mb'),
   /** JSON body limit for POST /api/v1/files only (a 3 MB file is ~4 MB as base64). */
   FILES_BODY_LIMIT: z.string().default('5mb'),
+  /** POST /books/restore takes a whole backup file */
+  RESTORE_BODY_LIMIT: z.string().default('30mb'),
   REQUEST_TIMEOUT_MS: z.coerce.number().int().min(100).default(30_000),
 
   /** docs 05 §5.2: 300 requests per minute per IP. */
@@ -65,6 +67,11 @@ export const envSchema = z.object({
    * (100 by default) with room for migrations and admin tools. Ignored if DATABASE_URL sets connection_limit.
    */
   DB_POOL_SIZE: z.coerce.number().int().min(1).max(100).default(10),
+  /** Old-PgBouncer compatibility (pool-url.ts). Off: Neon's pooler keeps prepared statements, ~5× fewer round trips. */
+  DB_PGBOUNCER_MODE: z
+    .enum(['true', 'false', '1', '0'])
+    .default('false')
+    .transform((v) => v === 'true' || v === '1'),
   /** Queries slower than this are logged as warnings (without their values) so they can be indexed. */
   DB_SLOW_QUERY_MS: z.coerce.number().int().min(10).default(1_500),
 
@@ -82,6 +89,8 @@ export const envSchema = z.object({
 
   // ------------------------------------------------------------------ sign-in
   SESSION_TTL_DAYS: z.coerce.number().int().min(1).max(365).default(30),
+  /** How long a checked sign-in is remembered in memory (auth-cache.ts). 0 = check the database on every request. */
+  AUTH_CACHE_TTL_MS: z.coerce.number().int().min(0).max(60_000).default(15_000),
   /** Wrong passwords in a row before the account locks for LOGIN_LOCK_MINUTES. */
   LOGIN_MAX_FAILS: z.coerce.number().int().min(3).default(8),
   LOGIN_LOCK_MINUTES: z.coerce.number().int().min(1).default(10),
@@ -144,6 +153,54 @@ export const envSchema = z.object({
   /** What the LOG FILES keep. 'debug' adds the reason of every refused request. */
   /** NestJS Observe key pair (`npx @nestjs/observe link`). Observe is off without both. */
   OBSERVE_APP_KEY: z.string().optional(),
+
+  // ---------------------------------------------------------------- courier, WhatsApp/SMS, assistant
+  /**
+   * 32 random bytes, base64 (`openssl rand -base64 32`): encrypts courier and messaging keys saved
+   * by admins (AES-256-GCM, docs 05 §5.6). Required in production; development derives one from
+   * AUTH_CODE_SECRET. SECRETS_KEY_OLD: the previous key while rotating (read with either, saved with the new).
+   */
+  SECRETS_KEY: z.string().optional(),
+  SECRETS_KEY_OLD: z.string().optional(),
+  /** Server-wide courier keys win over keys saved in the app (same names as exin-app's .env). */
+  STEADFAST_API_KEY: z.string().optional(),
+  STEADFAST_SECRET_KEY: z.string().optional(),
+  STEADFAST_BASE_URL: z.string().optional(),
+  PATHAO_CLIENT_ID: z.string().optional(),
+  PATHAO_CLIENT_SECRET: z.string().optional(),
+  PATHAO_USERNAME: z.string().optional(),
+  PATHAO_PASSWORD: z.string().optional(),
+  PATHAO_STORE_ID: z.string().optional(),
+  PATHAO_BASE_URL: z.string().optional(),
+  REDX_TOKEN: z.string().optional(),
+  REDX_BASE_URL: z.string().optional(),
+  WHATSAPP_TOKEN: z.string().optional(),
+  WHATSAPP_PHONE_NUMBER_ID: z.string().optional(),
+  WHATSAPP_TEMPLATE: z.string().optional(),
+  WHATSAPP_TEMPLATE_LANGUAGE: z.string().optional(),
+  /** Webhooks (docs 06 §6.3–6.4). Unset → that webhook answers 404. */
+  WHATSAPP_APP_SECRET: z.string().min(16).optional(),
+  WHATSAPP_VERIFY_TOKEN: z.string().min(16).optional(),
+  /** The secret part of the courier webhook URL: /hooks/courier/<provider>/<key>. At least 32 random characters. */
+  COURIER_WEBHOOK_KEY: z.string().min(32).optional(),
+  /**
+   * Background jobs (docs 06 §6.7, jobs.service.ts): courier polling every 30 min, the stock check
+   * at 02:00 and session clean-up at 02:30 (Asia/Dhaka). Off by default so a dev machine never calls
+   * couriers on its own; turn on where exactly one deployment should run them (cluster-safe anyway).
+   */
+  JOBS_ENABLED: z.enum(['true', 'false', '1', '0']).default('false').transform((v) => v === 'true' || v === '1'),
+  /**
+   * The daily due reminders at 10:00 from the server, so they go out even when nobody signs in.
+   * Separate switch: they send real WhatsApp/SMS. The app's own once-a-day run (AutoReminders) sees
+   * lastReminderRun and does not send them twice.
+   */
+  JOB_REMINDERS: z.enum(['true', 'false', '1', '0']).default('false').transform((v) => v === 'true' || v === '1'),
+  SMS_API_KEY: z.string().optional(),
+  SMS_SENDER_ID: z.string().optional(),
+  SMS_GATEWAY: z.string().optional(),
+  /** Turns on Claude for the "Ask" assistant; without it the built-in answerer replies. */
+  ANTHROPIC_API_KEY: z.string().optional(),
+  ASSISTANT_MODEL: z.string().default('claude-opus-5-5'),
   OBSERVE_APP_SECRET: z.string().optional(),
 
   LOG_LEVEL: z
@@ -170,6 +227,9 @@ export const envSchema = z.object({
         if (!env[key]) ctx.addIssue({ code: 'custom', path: [key], message: `${key} is required when STORAGE_DRIVER=cloudinary` });
       }
     }
+    for (const key of ['SECRETS_KEY', 'SECRETS_KEY_OLD'] as const) {
+      if (env[key] && Buffer.from(env[key], 'base64').length !== 32) ctx.addIssue({ code: 'custom', path: [key], message: `${key} must be 32 bytes in base64 (openssl rand -base64 32)` });
+    }
     if (env.SUPERADMIN_PASSWORD && !env.SUPERADMIN_EMAIL && !env.SUPERADMIN_PHONE) {
       ctx.addIssue({ code: 'custom', path: ['SUPERADMIN_EMAIL'], message: 'Set SUPERADMIN_EMAIL and/or SUPERADMIN_PHONE to go with SUPERADMIN_PASSWORD' });
     }
@@ -182,6 +242,7 @@ export const envSchema = z.object({
         ctx.addIssue({ code: 'custom', path: ['MAIL_DRIVER'], message: 'Use MAIL_DRIVER=smtp in production – log/file never deliver email' });
       }
       if (env.AUTH_CODE_SECRET === DEV_AUTH_CODE_SECRET) ctx.addIssue({ code: 'custom', path: ['AUTH_CODE_SECRET'], message: 'Set AUTH_CODE_SECRET to your own random value in production' });
+      if (!env.SECRETS_KEY) ctx.addIssue({ code: 'custom', path: ['SECRETS_KEY'], message: 'Set SECRETS_KEY (openssl rand -base64 32) in production – it protects saved courier and SMS keys' });
       if (/@localhost>?$/.test(env.MAIL_FROM)) ctx.addIssue({ code: 'custom', path: ['MAIL_FROM'], message: 'Set MAIL_FROM to a real sender address in production' });
     }
   });

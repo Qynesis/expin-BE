@@ -13,7 +13,7 @@ import { skipTake, toPage } from '../../../common/pagination.js';
 import { AuditService } from '../../../infra/audit/audit.service.js';
 import { bumpBooksVersion, lockProducts, nextNo } from '../../../infra/prisma/counters.js';
 import { PrismaService, type Tx } from '../../../infra/prisma/prisma.service.js';
-import { moveStock } from '../../../infra/prisma/stock.js';
+import { moveStockMany } from '../../../infra/prisma/stock.js';
 import type { AuthUser } from '../../auth/types/auth-context.js';
 import { isAdminUser } from '../../../common/access.js';
 import { allocateSiteStock } from '../domain/site-stock.js';
@@ -42,20 +42,25 @@ export class SitesService {
     return s.main ? null : s.id;
   }
 
-  /** Quantity per site for the given products (all products when omitted). */
-  async stockBySite(db: Tx | PrismaService, productIds?: string[]): Promise<{ mainId: string; sites: WarehouseSite[]; qty: Map<string, Map<string, Dec>> }> {
-    const sites = await this.sites(db);
+  /**
+   * Stock per product per site. One round trip: the sites, the moves into non-main sites and the
+   * products' stock are read side by side (pass `known` stock to skip the last one).
+   */
+  async stockBySite(db: Tx | PrismaService, productIds?: string[], known?: { id: string; stock: Prisma.Decimal }[]): Promise<{ mainId: string; sites: WarehouseSite[]; qty: Map<string, Map<string, Dec>> }> {
+    const filter = productIds ? Prisma.sql`AND "productId" = ANY(${productIds}::uuid[])` : Prisma.empty;
+    const [sites, allSums, products] = await Promise.all([
+      this.sites(db),
+      db.$queryRaw<{ productId: string; siteId: string; qty: Prisma.Decimal }[]>`
+        SELECT "productId", "siteId", SUM(qty) AS qty FROM "StockMove"
+        WHERE "siteId" IS NOT NULL ${filter}
+        GROUP BY "productId", "siteId"`,
+      known ?? db.product.findMany({ where: productIds ? { id: { in: productIds } } : {}, select: { id: true, stock: true } }),
+    ]);
     const main = sites[0];
     const mainId = main?.id ?? 'main';
     const others = sites.filter((s) => s.id !== main?.id);
-    const filter = productIds ? Prisma.sql`AND "productId" = ANY(${productIds}::uuid[])` : Prisma.empty;
-    const sums = others.length
-      ? await db.$queryRaw<{ productId: string; siteId: string; qty: Prisma.Decimal }[]>`
-          SELECT "productId", "siteId", SUM(qty) AS qty FROM "StockMove"
-          WHERE "siteId" = ANY(${others.map((s) => s.id)}::uuid[]) ${filter}
-          GROUP BY "productId", "siteId"`
-      : [];
-    const products = await db.product.findMany({ where: productIds ? { id: { in: productIds } } : {}, select: { id: true, stock: true } });
+    const otherIds = new Set(others.map((s) => s.id));
+    const sums = allSums.filter((r) => otherIds.has(r.siteId)); // moves into the main site count as main
     const bySite = new Map<string, Map<string, Prisma.Decimal>>();
     for (const r of sums) {
       const m = bySite.get(r.productId) ?? new Map();
@@ -162,7 +167,7 @@ export class SitesService {
       this.prisma.product.findMany({ where, orderBy: { name: 'asc' }, ...skipTake(q), select: { id: true, code: true, name: true, unit: true, kind: true, stock: true, lowAt: true, cost: true } }),
       this.prisma.product.count({ where }),
     ]);
-    const { qty, sites } = await this.stockBySite(this.prisma, rows.map((r) => r.id));
+    const { qty, sites } = await this.stockBySite(this.prisma, rows.map((r) => r.id), rows);
     const cost = seesCost(who);
     const items = rows.map(({ cost: c, ...p }) => {
       const per = qty.get(p.id) ?? new Map<string, Dec>();
@@ -209,11 +214,11 @@ export class SitesService {
       const t = await tx.stockTransfer.create({ data: { number, date, fromId: from.id, toId: to.id, note: dto.note, by: who.name, lines: dto.lines } });
       const fromSite = from.main ? null : from.id;
       const toSite = to.main ? null : to.id;
-      for (const l of dto.lines) {
-        // −qty at the source and +qty at the destination: Product.stock does not change
-        await moveStock(tx, { productId: l.productId, qty: -l.qty, kind: 'transfer_out', date, refType: 'StockTransfer', refId: t.id, refNo: number, siteId: fromSite, by: who.userId });
-        await moveStock(tx, { productId: l.productId, qty: l.qty, kind: 'transfer_in', date, refType: 'StockTransfer', refId: t.id, refNo: number, siteId: toSite, by: who.userId });
-      }
+      // −qty at the source and +qty at the destination: Product.stock does not change
+      await moveStockMany(tx, dto.lines.flatMap((l) => [
+        { productId: l.productId, qty: -l.qty, kind: 'transfer_out' as const, date, refType: 'StockTransfer', refId: t.id, refNo: number, siteId: fromSite, by: who.userId },
+        { productId: l.productId, qty: l.qty, kind: 'transfer_in' as const, date, refType: 'StockTransfer', refId: t.id, refNo: number, siteId: toSite, by: who.userId },
+      ]));
       await bumpBooksVersion(tx);
       await this.audit.inTx(tx, who, { action: 'stock.transferred', target: `transfer:${t.id}`, detail: { number, from: from.id, to: to.id } });
       return t;

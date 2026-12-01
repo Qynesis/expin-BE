@@ -46,7 +46,7 @@ describe('env rules', () => {
 
   it('production refuses email that never leaves the server', () => {
     const r = envSchema.safeParse({ NODE_ENV: 'production', MAIL_DRIVER: 'log' });
-    expect(r.error?.issues.map((i) => i.path[0])).toEqual(expect.arrayContaining(['MAIL_DRIVER', 'MAIL_FROM', 'AUTH_CODE_SECRET']));
+    expect(r.error?.issues.map((i) => i.path[0])).toEqual(expect.arrayContaining(['MAIL_DRIVER', 'MAIL_FROM', 'AUTH_CODE_SECRET', 'SECRETS_KEY']));
   });
 
   it('numbers and booleans are read from text', () => {

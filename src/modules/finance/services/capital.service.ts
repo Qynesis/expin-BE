@@ -23,6 +23,7 @@ import { PrismaService, type Tx } from '../../../infra/prisma/prisma.service.js'
 import type { AuthUser } from '../../auth/types/auth-context.js';
 import { monthlyDepreciation, splitShares } from '../domain/finance-calc.js';
 import type { AssetDto, DepreciationDto, DisposeDto, DistributeDto, InvestorDto, InvestorMoneyDto } from '../dto/finance.dto.js';
+import { BooksService } from '../../books/books.service.js';
 import { ReportsService } from './reports.service.js';
 
 const n = (x: Prisma.Decimal | number | null | undefined) => Number(x ?? 0);
@@ -34,6 +35,7 @@ export class CapitalService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly reports: ReportsService,
+    private readonly books: BooksService,
   ) {}
 
   private async done(tx: Tx, who: AuthUser, action: string, target: string, detail?: Record<string, unknown>) {
@@ -194,24 +196,28 @@ export class CapitalService {
     return rows;
   }
 
-  /** Σ monthly net profit from the first month with records to this month, minus everything distributed. */
+  /**
+   * Σ monthly net profit from the first month with records to this month, minus everything distributed.
+   * Profit comes from the cached books (the app's own P&L); the distributed total from `db`, so inside
+   * a distribution's transaction it counts what that transaction sees.
+   */
   private async pool(db: Tx | PrismaService) {
-    const [first] = await db.$queryRaw<{ m: string | null }[]>`
-      SELECT to_char(MIN(d), 'YYYY-MM') AS m FROM (
-        SELECT MIN(date) AS d FROM "Invoice" WHERE status = 'final' AND NOT sample
-        UNION ALL SELECT MIN(date) FROM "Expense"
-        UNION ALL SELECT MIN(to_date(month || '-01', 'YYYY-MM-DD')) FROM "PayrollRun") x`;
+    const [books, dist] = await Promise.all([this.books.get(), db.profitDistribution.aggregate({ _sum: { amount: true } })]);
     const now = todayISO().slice(0, 7);
-    let profit = 0;
-    for (let m = first?.m ?? now; m <= now; m = addMonths(m, 1)) profit += (await this.reports.pnlFor(m)).net;
-    const distributed = n((await db.profitDistribution.aggregate({ _sum: { amount: true } }))._sum.amount);
+    const months = [
+      ...books.invoices.filter((i) => i.status === 'final' && !i.sample).map((i) => i.date.slice(0, 7)),
+      ...books.expenses.map((e) => e.date.slice(0, 7)),
+      ...books.payroll.map((r) => r.month),
+    ].sort();
+    const profit = await this.reports.netProfitBetween(months[0] ?? now, now, books);
+    const distributed = n(dist._sum.amount);
     return { profit: r2(profit), distributed: r2(distributed), pool: r2(profit - distributed) };
   }
 
   async investors(who: AuthUser) {
     requireLevel(who, 'investors', 'view');
-    const rows = await this.rows(this.prisma);
-    return { rows, totalCapital: r2(rows.reduce((s, r) => s + r.capital, 0)), ...(seesProfit(who) ? await this.pool(this.prisma) : {}) };
+    const [rows, pool] = await Promise.all([this.rows(this.prisma), seesProfit(who) ? this.pool(this.prisma) : null]);
+    return { rows, totalCapital: r2(rows.reduce((s, r) => s + r.capital, 0)), ...pool };
   }
 
   async investor(who: AuthUser, id: string) {
@@ -225,12 +231,18 @@ export class CapitalService {
   saveInvestor(who: AuthUser, dto: InvestorDto, id?: string) {
     requireLevel(who, 'investors', 'edit');
     return this.prisma.tx(async (tx) => {
-      const data = { ...dto, joined: toDbDate(dto.joined) };
+      const { capital, method, date, ...rest } = dto;
+      if (id && capital) throw DomainError.badRequest('Add capital to an existing investor with investor money.');
+      const data = { ...rest, joined: toDbDate(rest.joined) };
       const i = id
         ? await tx.investor.update({ where: { id }, data, omit: { legacyId: true } }).catch(() => {
             throw DomainError.notFound('That investor');
           })
         : await tx.investor.create({ data, omit: { legacyId: true } });
+      if (!id && capital) {
+        const day = pastDay(date ?? rest.joined);
+        await tx.investorTxn.create({ data: { investorId: i.id, kind: 'invest', date: day, amount: round2(capital), method, note: 'First capital' } });
+      }
       await this.done(tx, who, id ? 'investor.updated' : 'investor.created', `investor:${i.id}`);
       return i;
     });

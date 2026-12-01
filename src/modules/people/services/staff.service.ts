@@ -329,9 +329,14 @@ export class StaffService {
     return this.prisma.tx(async (tx) => {
       const w = await tx.workPlace.findUnique({ where: { id } });
       if (!w) throw DomainError.notFound('That workplace');
-      const staff = await tx.employee.findMany({ where: { active: true }, select: { id: true, placeId: true } });
-      let here = 0;
-      for (const e of staff) if ((await this.postingOf(tx, e)).place?.id === id) here++;
+      // where everyone works today, in one query: the latest live transfer on or before today, else placeId
+      const [{ here }] = await tx.$queryRaw<{ here: number }[]>`
+        SELECT COUNT(*)::int AS here FROM "Employee" e
+        LEFT JOIN LATERAL (
+          SELECT t."toId" FROM "StaffTransfer" t
+          WHERE t."employeeId" = e.id AND NOT t.cancelled AND t.date <= ${toDbDate(todayISO())}
+          ORDER BY t.date DESC, t.at DESC LIMIT 1) cur ON true
+        WHERE e.active AND COALESCE(cur."toId", e."placeId") = ${id}::uuid`;
       if (here) throw DomainError.badRequest(`${here} ${here === 1 ? 'person works' : 'people work'} at ${w.name}. Transfer them first.`);
       if (await tx.staffTransfer.count({ where: { toId: id, cancelled: false, date: { gt: toDbDate(todayISO()) } } })) throw DomainError.badRequest(`Someone is being transferred to ${w.name}. Cancel that first.`);
       const used = (await tx.staffTransfer.count({ where: { OR: [{ toId: id }, { fromId: id }] } })) + (await tx.employee.count({ where: { placeId: id } }));
