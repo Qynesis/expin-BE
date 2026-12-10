@@ -7,7 +7,7 @@ describe('withPoolSettings', () => {
   it('adds pool size, wait time and connect timeout', () => {
     const u = new URL(withPoolSettings('postgresql://exin:exin@db:5432/exin?schema=public', 10));
     expect(u.searchParams.get('connection_limit')).toBe('10');
-    expect(u.searchParams.get('pool_timeout')).toBe('10');
+    expect(u.searchParams.get('pool_timeout')).toBe('20');
     expect(u.searchParams.get('connect_timeout')).toBe('15');
     expect(u.searchParams.get('schema')).toBe('public');
     expect(u.searchParams.has('pgbouncer')).toBe(false);

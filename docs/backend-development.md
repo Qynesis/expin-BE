@@ -45,7 +45,7 @@ names the module whose routes save that screen's changes. All 137 actions in the
 | Reports (`reports`) | `GET /reports/pnl[-months]`, `/reports/profit-months`, `/reports/sales[-overview]` | – |
 | Insights (`insights`) | `GET /insights/*` | – |
 | Employees, attendance, reports | `GET /people/overview`, `/leave/overview`, `/attendance/month`, `/staff`, `/workplaces/overview`, `/employees/:id/profile` | `people` |
-| My work | `GET /my-work` | `people` (check-in, leave, reports) |
+| My work (anyone linked to an employee; the Superadmin links their own login with PATCH `/me { employeeId }`) | `GET /my-work`; `GET /books` cut to the person's own pay, sales, attendance, leave and reports (`books-mask.ts`) | `people` (POST `attendance/check`, POST/DELETE `leave`, `work-reports` submit/edit/withdraw/reply) |
 | Correct records | the lists above | `corrections` (Superadmin, or admins with a grant) |
 | Company, users, roles | `GET /company`, `/users`, `/admins`, `/roles`, `/audit`, `/jobs`, `/emails` | `company`, `users`, `roles`, `settings`, `jobs` |
 

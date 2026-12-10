@@ -11,7 +11,11 @@
  *   pay        without Employees: salary, rates, contract, NID, address and emergency contact go;
  *              the person's own record keeps them (My work)
  *   own only   attendance, leave and written reports: everything with Attendance / Employees /
- *              Staff reports, otherwise only the person's own (and their direct reports' reports)
+ *              Staff reports, otherwise only the person's own (and their direct reports' reports).
+ *              Pay (payroll lines, advances): everything with Employees / Cashbook / Reports /
+ *              Accounts, otherwise the person's own. Bills, collections, returns, deliveries for a
+ *              role whose only sales screen is My work: what they sold or collected, and the
+ *              dealers they handle (for "Dealers you handle" and their dues)
  *   users      admins see every login; others only themselves
  *
  * Numbered records keep their number as `id` (the app's ids) and carry the database `uuid` too, for
@@ -48,6 +52,7 @@ const COLLECTION_PAGES: Partial<Record<Collection, PageId[]>> = {
   imports: ['imports', 'trade', 'customs', 'warehouse', 'products', 'raw-materials', 'cashbook', 'reports', 'dashboard', 'accounts'],
   invoices: ['sell', 'dealers', 'deliveries', 'cashbook', 'reports', 'sales-analytics', 'insights', 'dashboard', 'courier', 'accounts', 'my-work'],
   collections: ['sell', 'dealers', 'cashbook', 'reports', 'insights', 'dashboard', 'accounts', 'my-work'],
+  // (with My work only, bills and collections are cut to the person's own below)
   deliveries: ['deliveries', 'sell', 'dealers', 'warehouse', 'products', 'transport', 'dashboard'],
   returns: ['deliveries', 'sell', 'dealers', 'warehouse', 'products', 'reports'],
   quotes: ['sell', 'dealers'],
@@ -59,6 +64,9 @@ const COLLECTION_PAGES: Partial<Record<Collection, PageId[]>> = {
   adjustments: ['products', 'raw-materials', 'warehouse'],
   productions: ['products', 'raw-materials', 'warehouse'],
 };
+
+/** Screens that show the company's bills and collections in full (everything but My work). */
+const SALES_PAGES: PageId[] = ['sell', 'dealers', 'deliveries', 'cashbook', 'reports', 'sales-analytics', 'insights', 'dashboard', 'courier', 'accounts'];
 
 const zero = <T extends object>(x: T, keys: (keyof T)[]): T => {
   const out = { ...x };
@@ -86,6 +94,25 @@ export function maskForRole(db: Db, who: AuthUser): Db {
     );
   }
   if (!isAdminUser(who)) out.users = db.users.filter((u) => u.id === who.userId);
+
+  // My work: the person's own pay, and (for sales staff) their own selling, even without the office screens
+  if (!can(COLLECTION_PAGES.payroll!)) {
+    out.payroll = me ? db.payroll.map((p) => ({ ...p, lines: p.lines.filter((l) => l.employeeId === me) })).filter((p) => p.lines.length > 0) : [];
+    out.advances = me ? db.advances.filter((a) => a.employeeId === me) : [];
+  }
+  if (!can(SALES_PAGES)) {
+    if (me && can(['my-work'])) {
+      const mine = new Set(db.dealers.filter((d) => d.salesId === me).map((d) => d.id));
+      out.invoices = db.invoices.filter((i) => i.soldBy === me || mine.has(i.dealerId));
+      const bills = new Set(out.invoices.map((i) => i.id));
+      out.collections = db.collections.filter((c) => c.collectedBy === me || mine.has(c.dealerId));
+      if (!can(COLLECTION_PAGES.returns!)) out.returns = (db.returns ?? []).filter((r) => mine.has(r.dealerId) || bills.has(r.invoiceId));
+      if (!can(COLLECTION_PAGES.deliveries!)) out.deliveries = (db.deliveries ?? []).filter((d) => mine.has(d.dealerId) || bills.has(d.invoiceId));
+    } else {
+      out.invoices = [];
+      out.collections = [];
+    }
+  }
 
   // the office copy of bills (company costs of the sale, office note): costs people and admins (they approve)
   if (!seesCost(who) && !isAdminUser(who)) {

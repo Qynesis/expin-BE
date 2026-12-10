@@ -5,6 +5,7 @@ import { skipTake, toPage } from '../../../common/pagination.js';
 import { AuditService } from '../../../infra/audit/audit.service.js';
 import { hashPassword } from '../../../infra/crypto/password.js';
 import { PrismaService, type Tx } from '../../../infra/prisma/prisma.service.js';
+import { bumpBooksVersion } from '../../../infra/prisma/counters.js';
 import { forgetSignedInUsers } from '../../auth/services/auth-cache.js';
 import type { AuthUser } from '../../auth/types/auth-context.js';
 
@@ -77,9 +78,11 @@ export class UsersService {
   }
 
   private async checkEmployee(tx: Tx, employeeId: string, exceptUserId?: string) {
-    if (!(await tx.employee.findUnique({ where: { id: employeeId }, select: { id: true } }))) throw DomainError.badRequest('That employee does not exist.');
-    const taken = await tx.user.findFirst({ where: { employeeId, ...(exceptUserId ? { id: { not: exceptUserId } } : {}) }, select: { id: true } });
-    if (taken) throw DomainError.conflict('That employee already has a login.');
+    const e = await tx.employee.findUnique({ where: { id: employeeId }, select: { active: true, leftOn: true } });
+    if (!e) throw DomainError.badRequest('That employee does not exist.', { field: 'employeeId' });
+    if (!e.active || e.leftOn) throw DomainError.badRequest('That employee has left.', { field: 'employeeId' });
+    const taken = await tx.user.findFirst({ where: { employeeId, ...(exceptUserId ? { id: { not: exceptUserId } } : {}) }, select: { name: true } });
+    if (taken) throw DomainError.conflict(`That employee already has a login (${taken.name}).`, { field: 'employeeId' });
   }
 
   // ---------------------------------------------------------------- reads
@@ -118,6 +121,7 @@ export class UsersService {
         data: { name: dto.name, email: dto.email ?? null, phone: dto.phone ?? null, passwordHash, roleId: role.id, employeeId: dto.employeeId ?? null, createdBy: who.userId },
         select: PUBLIC_USER,
       });
+      await bumpBooksVersion(tx); // users[] in the books
       await this.audit.inTx(tx, who, { action: 'user.created', target: `user:${user.id}`, detail: { role: role.key } });
       await this.emails.queue(
         { to: user.email, toName: user.name, template: 'account.created', data: { name: user.name, login: user.email ?? user.phone ?? '', role: role.name }, createdBy: who.userId },
@@ -156,6 +160,7 @@ export class UsersService {
 
       const user = await tx.user.update({ where: { id: userId }, data, select: PUBLIC_USER });
       if (!user.email && !user.phone) throw DomainError.badRequest('An account needs an email or a phone number.');
+      await bumpBooksVersion(tx); // users[] in the books
       await this.audit.inTx(tx, who, {
         action: data.roleId ? 'user.role.changed' : 'user.updated',
         target: `user:${userId}`,
@@ -208,6 +213,7 @@ export class UsersService {
         data: { status: 'on_hold', holdReason: dto.reason, heldAt: new Date(), heldBy: who.userId },
         select: PUBLIC_USER,
       });
+      await bumpBooksVersion(tx); // users[] in the books
       await this.audit.inTx(tx, who, { action: 'user.held', target: `user:${userId}`, detail: { reason: dto.reason } });
       await this.emails.queue({ to: target.email, toName: target.name, template: 'account.held', data: { name: target.name, reason: dto.reason }, createdBy: who.userId }, tx);
       return u;
@@ -226,6 +232,7 @@ export class UsersService {
         data: { status: 'active', holdReason: null, heldAt: null, heldBy: null, failedLogins: 0, lockedUntil: null },
         select: PUBLIC_USER,
       });
+      await bumpBooksVersion(tx); // users[] in the books
       await this.audit.inTx(tx, who, { action: 'user.released', target: `user:${userId}` });
       await this.emails.queue({ to: target.email, toName: target.name, template: 'account.released', data: { name: target.name }, createdBy: who.userId }, tx);
       return u;
@@ -248,6 +255,7 @@ export class UsersService {
       this.assertCanManage(who, await this.findTarget(tx, userId));
       await this.audit.inTx(tx, who, { action: 'user.removed', target: `user:${userId}` });
       await tx.user.delete({ where: { id: userId } }); // sessions go with it (ON DELETE CASCADE)
+      await bumpBooksVersion(tx); // users[] in the books
     });
     forgetSignedInUsers();
     return { ok: true };

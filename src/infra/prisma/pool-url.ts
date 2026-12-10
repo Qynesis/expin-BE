@@ -1,7 +1,9 @@
 /**
  * Adds connection settings to a Postgres URL, keeping any already there:
  *   connection_limit  connections this worker may open (DB_POOL_SIZE)
- *   pool_timeout      seconds a query waits for a free connection before failing (→ 503)
+ *   pool_timeout      seconds a query waits for a free connection before failing (→ 503) – 20 s,
+ *                     longer than connect_timeout: after a quiet spell every request waits for
+ *                     the waking database, and must not give up before the connection opens
  *   connect_timeout   seconds to open a connection – 15 s, because a sleeping Neon database
  *                     takes a few seconds to wake up on the first request
  *   pgbouncer=true    ONLY when asked (DB_PGBOUNCER_MODE=true) and the host is pooled. It wraps
@@ -18,7 +20,7 @@ export function withPoolSettings(url: string, poolSize: number, pgbouncerMode = 
       if (!u.searchParams.has(key)) u.searchParams.set(key, value);
     };
     set('connection_limit', String(poolSize));
-    set('pool_timeout', '10');
+    set('pool_timeout', '20');
     set('connect_timeout', '15');
     if (pgbouncerMode && isPooledHost(u.hostname)) set('pgbouncer', 'true');
     return u.toString();

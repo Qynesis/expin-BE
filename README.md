@@ -231,7 +231,7 @@ Tips for Neon:
 - A sleeping Neon database wakes up on the first request (a few seconds); `/api/health/ready` shows it.
 
 **Database – local instead**: `docker compose --profile local-db up -d db`, and set both URLs to
-`postgresql://exin:exin@localhost:5432/exin?schema=public`.
+`postgresql://exin:exin@localhost:5432/exin?schema=public` when running the API on the host.
 
 Then **remove `SUPERADMIN_PASSWORD` from `.env`** and change the password after the first sign-in.
 
@@ -239,19 +239,76 @@ Tests: `npm test` (unit) · `npm run test:e2e` · `npm run typecheck` · `npm ru
 
 ## Docker
 
+Copy `.env.example` to `.env` for a fresh setup. On a server, set `NODE_ENV=production` and configure
+the production CORS origins, authentication and encryption keys, Cloudinary, and SMTP. Set an
+explicit `CLUSTER_WORKERS` count for the container's 1 GB memory limit. Start with two workers
+and size `DB_POOL_SIZE` for the total across workers.
+
+**Neon or another external PostgreSQL instance.** Set `DATABASE_URL` and `DIRECT_URL` in `.env`.
+For Neon, use the pooled URL for `DATABASE_URL` and the direct URL for `DIRECT_URL`.
+
 ```bash
-npm install                          # once, so package-lock.json matches package.json (npm ci needs it)
-npx prisma migrate dev ...           # once, to create prisma/migrations (see Setup) – the image applies them
-docker compose up -d --build         # API on :3000 + PostgreSQL; migrations run when the API starts
-docker compose logs -f api
+docker compose up --build --wait --wait-timeout 180
+```
+
+**Local PostgreSQL 16.** Set `DOCKER_DATABASE_URL=postgresql://exin:exin@db:5432/exin?schema=public`
+in `.env`. Match the `POSTGRES_*` settings and URL-encode special characters in the credentials.
+Compose uses this URL for both application queries and migrations.
+
+```bash
+docker compose --profile local-db up --build --wait --wait-timeout 180
+docker compose --profile local-db down
+```
+
+**Deploy and operate.** Re-run the appropriate `up` command to deploy new code or apply changes
+to `.env`. The API applies committed Prisma migrations before it starts. To run migrations as
+a separate deployment step, set `RUN_MIGRATIONS=false` in `.env`, then run
+`docker compose build api` and `docker compose run --rm api npm run db:deploy` before `up`.
+Include `--profile local-db` for commands that use the local database.
+
+```bash
+docker compose ps
+docker compose logs --tail=100 -f api
 docker compose run --rm api node dist/scripts/setup.js --reset-password
 ```
 
-- The image runs as the `node` user; its code is read-only, only `logs/` and `storage/` are writable.
-- Compose adds: no extra Linux capabilities, `no-new-privileges`, read-only root filesystem,
-  1 GB memory limit, 20 s to finish requests on shutdown, Postgres reachable only from this machine.
-- `tini` is PID 1, so `docker stop` triggers the graceful shutdown.
-- Inside Docker the port is fixed (`PORT_SCAN_RANGE=0`); change the published port with `API_PORT`.
+- `--wait` waits for the API's `/api/v1/health/live` probe. Check `/api/v1/health/ready` after a
+  deployment to verify the database and storage. Both routes follow `API_PREFIX`.
+- The API listens on container port 3000. Set `API_PORT` to change the host port or
+  `API_BIND_ADDRESS=127.0.0.1` to publish only to a reverse proxy on the host. PostgreSQL is
+  published on host loopback at port 5432.
+- The API runs as a non-root user with a read-only root filesystem. Compose mounts persistent
+  volumes at `/app/logs` and `/app/storage`. Development file mail goes to `/app/logs/mail`.
+  Docker rotates the JSON console logs. `docker compose down` preserves the named volumes.
+- `tini` forwards the stop signal. Compose gives the API 45 seconds to exit by default.
+  Keep `API_STOP_GRACE_PERIOD` longer than the application's `SHUTDOWN_TIMEOUT_MS`.
+- Start the disposable test database with
+  `docker compose --profile test up --wait db-test`. It listens on host loopback at port 5433.
+- To use a separate environment file, pass it to both Compose and the API service, for example
+  `API_ENV_FILE=.env.server docker compose --env-file .env.server up --build --wait`.
+
+### Production with `docker run`
+
+Build the image with `docker build --pull -t exin-be:production .`. On the deployment host, supply
+a `.env.production` file with plain `KEY=value` entries. Set the production frontend origin in
+`CORS_ORIGINS`, use an external PostgreSQL address reachable from the container, and provide the
+Cloudinary, SMTP, and application secrets. Use unquoted `DATABASE_URL` and `DIRECT_URL` values
+because `docker run --env-file` preserves quote characters.
+
+```bash
+docker run -d --name exin-api \
+  --env-file .env.production \
+  -e NODE_ENV=production -e HOST=0.0.0.0 -e PORT=3000 -e PORT_SCAN_RANGE=0 \
+  -e CLUSTER_WORKERS=2 -e LOG_PRETTY=false -e LOG_DIR=/app/logs \
+  --publish 8000:3000 --restart unless-stopped --stop-timeout 45 \
+  --read-only --tmpfs /tmp:size=64m --cap-drop ALL --security-opt no-new-privileges \
+  --log-driver local --mount type=volume,src=exin-api-logs,dst=/app/logs \
+  exin-be:production
+```
+
+Use `--publish 127.0.0.1:8000:3000` when a reverse proxy on the same host handles public traffic.
+The API applies migrations on startup. Check `docker logs --tail 100 exin-api` and
+`curl -fsS http://localhost:8000/api/v1/health/ready` after startup.
 
 ## Email
 
@@ -307,7 +364,7 @@ or `MAIL_DRIVER=resend` with `RESEND_API_KEY`. Then sign in as an admin and call
 |---|---|
 | Server: cluster, port fallback, security headers, logs, health | done, tested (headers tested end to end) |
 | Email: outbox, retries, templates, admin log/test/retry | done; needs `npm install` + one migration |
-| Docker image + compose | written; `docker compose config` valid, image not built here (no Docker access) |
+| Docker image + Compose | supports Neon, local PostgreSQL 16, and a disposable test database |
 | Indexes: all 57 foreign keys, scan/receipt/partial/search indexes, pool, slow-query log | done |
 | Schema (80 tables) + constraints | written; run `npx prisma validate` after install |
 | Neon: pooled + direct URLs, pgbouncer mode, wake-up timeout | done |

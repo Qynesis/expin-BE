@@ -83,6 +83,7 @@ Body (`UpdateOwnProfileBody`):
 | `name` | string |  | min 1 chars, max 200 chars |
 | `email` | null or string |  |  |
 | `phone` | null or string |  |  |
+| `employeeId` | null or id |  |  |
 
 #### POST `/me/password`
 
@@ -983,7 +984,7 @@ Body (`EstimateBody`):
 |---|---|---|---|
 | `date` | date | yes |  |
 | `factoryId` | id | yes |  |
-| `type` | `material_supplied` \| `direct` |  | default "direct" |
+| `type` | `material_supplied` \| `direct` |  |  |
 | `productId` | id | yes |  |
 | `qty` | number | yes |  |
 | `rate` | number | yes |  |
@@ -1002,7 +1003,7 @@ Body (`EstimateBody`):
 |---|---|---|---|
 | `date` | date | yes |  |
 | `factoryId` | id | yes |  |
-| `type` | `material_supplied` \| `direct` |  | default "direct" |
+| `type` | `material_supplied` \| `direct` |  |  |
 | `productId` | id | yes |  |
 | `qty` | number | yes |  |
 | `rate` | number | yes |  |
@@ -1047,7 +1048,7 @@ Body (`OrderBody`):
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `factoryId` | id | yes |  |
-| `type` | `material_supplied` \| `direct` |  | default "direct" |
+| `type` | `material_supplied` \| `direct` |  |  |
 | `productId` | id | yes |  |
 | `qty` | number | yes |  |
 | `rate` | number | yes |  |
@@ -1059,7 +1060,7 @@ Body (`OrderBody`):
 | `materials[].productId` | id | yes |  |
 | `materials[].given` | number | yes |  |
 | `custom` | map |  | default {} |
-| `estimateId` | id |  |  |
+| `estimateId` | string |  | min 1 chars, max 60 chars |
 
 #### POST `/factory-orders/:id/amend`
 

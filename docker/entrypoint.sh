@@ -8,13 +8,27 @@ if [ "$#" -gt 0 ]; then
   exec "$@"
 fi
 
-if [ "${RUN_MIGRATIONS:-true}" = "true" ]; then
-  if [ -d prisma/migrations ] && [ -n "$(ls -A prisma/migrations 2>/dev/null)" ]; then
+stop_migration() {
+  kill -TERM "$migration_pid" 2>/dev/null || :
+  wait "$migration_pid" || :
+  exit "$1"
+}
+
+case "${RUN_MIGRATIONS:-true}" in
+  true)
     echo "Applying database migrations…"
-    node node_modules/prisma/build/index.js migrate deploy
-  else
-    echo "No migrations in prisma/migrations yet – create them with 'npx prisma migrate dev' (see README)." >&2
-  fi
-fi
+    ./node_modules/.bin/prisma migrate deploy &
+    migration_pid=$!
+    trap 'stop_migration 143' TERM
+    trap 'stop_migration 130' INT
+    wait "$migration_pid"
+    trap - TERM INT
+    ;;
+  false) ;;
+  *)
+    echo "RUN_MIGRATIONS must be true or false." >&2
+    exit 1
+    ;;
+esac
 
 exec node dist/main.js

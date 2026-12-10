@@ -46,7 +46,9 @@ export class PrismaService
     });
     this.txTimeout = env.DB_TX_TIMEOUT_MS;
     this.$on('warn', (e) => this.logger.warn(e.message));
-    this.$on('error', (e) => this.logger.error(e.message));
+    // a warning only: the error filter logs what really failed (a 500 or a 503), while expected
+    // refusals – such as a duplicate email answered with 409 – are not errors of the server
+    this.$on('error', (e) => this.logger.warn(e.message));
     // slow queries: the SQL text only, never the parameter values (they hold personal data)
     this.$on('query', (e) => {
       if (e.duration >= env.DB_SLOW_QUERY_MS) this.logger.warn({ durationMs: e.duration, query: e.query.slice(0, 1000) }, `Slow database query: ${e.duration} ms`);

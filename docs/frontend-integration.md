@@ -277,6 +277,44 @@ Some screens **inherit** from others until an admin sets them. For example, `del
 `sell`, `products` and `transport`, and `expenses` follows `cashbook`. `access` already includes
 this.
 
+### My work (everyone linked to an employee)
+
+My work is the screen for everyone whose login is linked to an employee: managers, sales officers,
+warehouse staff, workers, admins, and the Superadmin too when they are on the staff list. A login
+with no employee sees "Your login is not linked to an employee". Access is automatic
+(`my-work: view`); roles never set it.
+
+Linking: the Superadmin or an admin links a staff login with POST `/users` / PATCH `/users/:id`
+`{ employeeId }` (only the Superadmin for admins' logins); the Superadmin links **their own** login
+with PATCH `/me { employeeId }`. Superadmins and admins see the full books anyway; My work only adds
+their own page.
+
+What `GET /books` carries for a role whose only people/sales screen is My work:
+
+| Collection | What the person gets |
+|---|---|
+| `employees` | their own record in full (pay, NID, address, history); others: name, job, workplace only, pay 0 |
+| `attendance`, `leaveRequests` | their own |
+| `workReports` | their own and their direct reports' |
+| `payroll` | runs that paid them, with **only their own lines**; `advances`: their own |
+| `invoices`, `collections` | bills they sold (`soldBy`) or for dealers they handle (`Dealer.salesId`), and those dealers' collections, plus collections they took |
+| `returns`, `deliveries` | for those dealers and bills (so "Dealers you handle" shows the right due) |
+| `workplaces`, `staffTransfers` | all (the Workplace tab) |
+
+Roles that also open Employees / Cashbook / Reports / Accounts (pay) or Sell / Dealers / Cashbook…
+(sales) get those collections in full, as before.
+
+The changes it makes, all for the person's own records only:
+
+| Action on screen | Route | Notes |
+|---|---|---|
+| Check in / Check out | POST `attendance/check` `{ op: 'in', lat?, lng?, tz }` / `{ op: 'out', work?, output?, tz }` | 403 when the login has no employee or the person has left |
+| Apply for leave | POST `leave` `{ kind, from, to, half, reason }` (no `employeeId` = myself) | |
+| Withdraw leave | DELETE `leave/:id` | only their own request; an approved one comes off the register |
+| Write / edit a report | POST `work-reports`, PUT `work-reports/:id` | edit while `submitted` or `changes` |
+| Withdraw a report, reply | POST `work-reports/:id/withdraw`, POST `work-reports/:id/reply` | |
+| (read-out) | GET `my-work` | today, this month, leave balance, recent pay and reports, worked out on the server |
+
 ### Costs and profit
 
 Roles without "see costs" **do not receive** cost fields at all: `Product.cost` is missing from the
@@ -467,7 +505,7 @@ All paths are under `/api/v1`. **Who**: *public* = no sign-in; *signed in* = any
 | `useLogoutMutation` | POST `/logout` | signed in | → `{ ok }` |
 | `useLogoutOthersMutation` | POST `/logout-others` | signed in | → `{ ok, ended }` |
 | `useMeQuery` | GET `/me` | signed in | → `Me` (profile, `isAdmin`, `isSuperadmin`, `see`, `access`) |
-| `useUpdateOwnProfileMutation` | PATCH `/me` | superadmin | `{ name?, email?, phone? }` → `Me` |
+| `useUpdateOwnProfileMutation` | PATCH `/me` | superadmin | `{ name?, email?, phone?, employeeId? }` → `Me`. `employeeId` links the Superadmin's own login to an employee (`null` unlinks), so an owner on the staff list gets My work (`access['my-work']`: `view` when linked, `none` when not). 404 "That employee was not found.", 400 "That employee has left.", 409 "That employee already has a login (Rina)." |
 | `useChangeOwnPasswordMutation` | POST `/me/password` | signed in | `{ current, next }` → `{ ok }` (other devices signed out) |
 | `useForgotPasswordMutation` | POST `/password/forgot` | public | `{ login }` → `{ ok, message, expiresInMinutes }` |
 | `useVerifyResetCodeMutation` | POST `/password/verify-code` | public | `{ login, code }` → `{ ok }` |
@@ -498,6 +536,11 @@ Account rules (the server refuses with a message otherwise):
 - Nobody can change the Superadmin's account here; the Superadmin uses `PATCH /me` and
   `POST /me/password`.
 - Nobody can hold, delete or change the role of **their own** account.
+- `employeeId` (POST `/users`, PATCH `/users/:id`; `null` unlinks): one login per employee
+  (409 "That employee already has a login (Rina)."), and not a person who has left (400 "That
+  employee has left."). The app's My work for that person opens on the next poll: every change to a
+  login (create, change, hold, release, delete, and the Superadmin's own `PATCH /me`) moves the books
+  version, since `users[]` in the books carries name, email, role and `employeeId`.
 
 ### Roles – `endpoints/roles.api.ts`
 

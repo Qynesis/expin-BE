@@ -27,7 +27,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "setup": "node dist/scripts/setup.js",
     "docker:build": "docker build -t exin-be .",
-    "docker:up": "docker compose up -d --build",
+    "docker:up": "docker compose up --build --wait --wait-timeout 180",
     "docker:down": "docker compose down",
     "docker:logs": "docker compose logs -f api",
     "sync:shared": "node scripts/sync-shared.mjs"

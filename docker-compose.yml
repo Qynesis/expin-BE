@@ -1,27 +1,29 @@
-# exin-be: the API, with Neon (default) or a local PostgreSQL 16.
-#
-#   Neon (DATABASE_URL / DIRECT_URL in .env):
-#     docker compose up -d --build
-#   Local database instead of Neon – also set in .env:
-#     DOCKER_DATABASE_URL=postgresql://exin:exin@db:5432/exin?schema=public
-#     docker compose --profile local-db up -d --build
-#
-#   docker compose logs -f api            follow the API logs
-#   docker compose down                   stop (local data stays in the "pg" volume)
-#   docker compose --profile test up -d db-test     throw-away database for tests on :5433
-#
-# Settings come from .env (copy .env.example). Migrations run when the API starts (DIRECT_URL).
+# See README.md for Neon, local PostgreSQL and deployment commands.
+x-logging: &container-logging
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-postgres-healthcheck: &postgres-healthcheck
+  test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+  interval: 5s
+  timeout: 3s
+  retries: 12
+  start_period: 20s
 
 services:
   db:
     image: postgres:16
     profiles: [local-db]
     restart: unless-stopped
+    logging: *container-logging
+    stop_grace_period: 45s
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-exin}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-exin}
       POSTGRES_DB: ${POSTGRES_DB:-exin}
-    # tuned for a 2–4 GB server; raise shared_buffers to ~25% of RAM on bigger machines
+    # Starting values for a 2–4 GB host
     command:
       - postgres
       - -c
@@ -46,28 +48,29 @@ services:
       - idle_in_transaction_session_timeout=30s
     ports: ["127.0.0.1:5432:5432"]     # only this machine can reach it
     volumes: [pg:/var/lib/postgresql/data]
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
+    healthcheck: *postgres-healthcheck
     shm_size: 256mb
 
   api:
     build: .
     image: exin-be:latest
     restart: unless-stopped
-    env_file: .env
+    logging: *container-logging
+    env_file: ${API_ENV_FILE:-.env}
     environment:
       # Neon by default (from .env); DOCKER_DATABASE_URL points at the local "db" container instead
-      DATABASE_URL: ${DOCKER_DATABASE_URL:-${DATABASE_URL}}
-      DIRECT_URL: ${DOCKER_DATABASE_URL:-${DIRECT_URL}}
+      DATABASE_URL: ${DOCKER_DATABASE_URL:-${DATABASE_URL:-}}
+      DIRECT_URL: ${DOCKER_DATABASE_URL:-${DIRECT_URL:-}}
       HOST: 0.0.0.0
       PORT: 3000
       PORT_SCAN_RANGE: 0
       CLUSTER_WORKERS: ${CLUSTER_WORKERS:-2}
       DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
-    ports: ["${API_PORT:-3000}:3000"]
+      LOG_DIR: /app/logs
+      STORAGE_LOCAL_DIR: /app/storage
+      MAIL_DIR: /app/logs/mail
+      RUN_MIGRATIONS: "${RUN_MIGRATIONS:-true}"
+    ports: ["${API_BIND_ADDRESS:-0.0.0.0}:${API_PORT:-3000}:3000"]
     depends_on:
       db: { condition: service_healthy, required: false }   # only with --profile local-db
     volumes:
@@ -81,14 +84,16 @@ services:
     deploy:
       resources:
         limits: { memory: 1g }
-    stop_grace_period: 20s              # time to finish in-flight requests on shutdown
+    stop_grace_period: ${API_STOP_GRACE_PERIOD:-45s}
 
   db-test:
     image: postgres:16
     profiles: [test]
+    logging: *container-logging
     environment: { POSTGRES_USER: exin, POSTGRES_PASSWORD: exin, POSTGRES_DB: exin_test }
     ports: ["127.0.0.1:5433:5432"]
     tmpfs: [/var/lib/postgresql/data]
+    healthcheck: *postgres-healthcheck
 
 volumes:
   pg: {}

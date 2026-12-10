@@ -8,7 +8,7 @@ checked every 15 s with `?v=`); the extra reads are listed per feature.
 | | |
 |---|---|
 | Features | 38 |
-| Write functions (person → server) | 226 uses of 215 routes |
+| Write functions (person → server) | 228 uses of 215 routes |
 | Routes reached from a screen | 227 of 379 |
 | Functions with no route | **0** |
 
@@ -28,7 +28,7 @@ checked every 15 s with `?v=`); the extra reads are listed per feature.
 | Dashboard | `#/dashboard` | 0 | 0 | 0 | ✓ |
 | Dealers | `#/dealers` | 4 | 0 | 0 | ✓ |
 | Delivery and returns | `#/deliveries` | 5 | 0 | 0 | ✓ |
-| Employees and workers | `#/employees` | 17 | 0 | 0 | ✓ |
+| Employees and workers | `#/employees` | 19 | 0 | 0 | ✓ |
 | Expenses | `#/expenses` | 7 | 0 | 0 | ✓ |
 | Factory orders | `#/factory-orders` | 14 | 0 | 0 | ✓ |
 | Fixed assets | `#/fixed-assets` | 7 | 0 | 0 | ✓ |
@@ -979,8 +979,10 @@ Screen `#/employees` · code `src/features/employees`
 | Save Place | POST `/workplaces` | employees: edit | `act('savePlace')` |
 | Transfer Staff | POST `/staff-transfers` | employees: edit | `act('transferStaff')` |
 | Remove Place | DELETE `/workplaces/:id` | employees: edit | `act('removePlace')` |
+| Send users/:id | PATCH `/users/:id` | Superadmin | `call()` |
 | Leave – POST leave | POST `/leave` | employees: edit | `leave()` |
 | Leave – DELETE leave/:id | DELETE `/leave/:id` | employees: edit | `leave()` |
+| Update Own Profile | PATCH `/me` | Superadmin | `useUpdateOwnProfileMutation` |
 
 Also uses the forms of other features (their functions above/below count for this screen too):
 - Cashbook and dues: `AddExpenseSheet`
@@ -1194,6 +1196,29 @@ Body (`PeopleTransferBody`):
 | `allowance` | number |  |  |
 | `note` | string |  | max 1000 chars, default "" |
 
+#### PATCH `/users/:id`
+
+Body (`UpdateUserBody`):
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `name` | string |  | min 1 chars, max 200 chars |
+| `email` | null or string |  |  |
+| `phone` | null or string |  |  |
+| `roleId` | id |  |  |
+| `employeeId` | null or id |  |  |
+
+#### PATCH `/me`
+
+Body (`UpdateOwnProfileBody`):
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `name` | string |  | min 1 chars, max 200 chars |
+| `email` | null or string |  |  |
+| `phone` | null or string |  |  |
+| `employeeId` | null or id |  |  |
+
 ## Expenses
 
 Screen `#/expenses` · code `src/features/expenses`
@@ -1406,7 +1431,7 @@ Body (`EstimateBody`):
 |---|---|---|---|
 | `date` | date | yes |  |
 | `factoryId` | id | yes |  |
-| `type` | `material_supplied` \| `direct` |  | default "direct" |
+| `type` | `material_supplied` \| `direct` |  |  |
 | `productId` | id | yes |  |
 | `qty` | number | yes |  |
 | `rate` | number | yes |  |
@@ -1425,7 +1450,7 @@ Body (`EstimateBody`):
 |---|---|---|---|
 | `date` | date | yes |  |
 | `factoryId` | id | yes |  |
-| `type` | `material_supplied` \| `direct` |  | default "direct" |
+| `type` | `material_supplied` \| `direct` |  |  |
 | `productId` | id | yes |  |
 | `qty` | number | yes |  |
 | `rate` | number | yes |  |
@@ -1443,7 +1468,7 @@ Body (`OrderBody`):
 | Field | Type | Required | Notes |
 |---|---|---|---|
 | `factoryId` | id | yes |  |
-| `type` | `material_supplied` \| `direct` |  | default "direct" |
+| `type` | `material_supplied` \| `direct` |  |  |
 | `productId` | id | yes |  |
 | `qty` | number | yes |  |
 | `rate` | number | yes |  |
@@ -1455,7 +1480,7 @@ Body (`OrderBody`):
 | `materials[].productId` | id | yes |  |
 | `materials[].given` | number | yes |  |
 | `custom` | map |  | default {} |
-| `estimateId` | id |  |  |
+| `estimateId` | string |  | min 1 chars, max 60 chars |
 
 #### POST `/factory-orders/:id/receive`
 
@@ -2271,6 +2296,7 @@ Body (`UpdateOwnProfileBody`):
 | `name` | string |  | min 1 chars, max 200 chars |
 | `email` | null or string |  |  |
 | `phone` | null or string |  |  |
+| `employeeId` | null or id |  |  |
 
 #### POST `/me/password`
 

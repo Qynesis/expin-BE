@@ -6,6 +6,7 @@ import { loadEnv } from '../../../core/config/env.js';
 import { AuditService } from '../../../infra/audit/audit.service.js';
 import { dummyHash, hashPassword, needsRehash, verifyPassword } from '../../../infra/crypto/password.js';
 import { PrismaService } from '../../../infra/prisma/prisma.service.js';
+import { bumpBooksVersion } from '../../../infra/prisma/counters.js';
 import { canSee, isAdmin, isSuperadmin, levelsFor, parsePerms, parseSee } from '../../roles/domain/permissions.js';
 import type { AuthUser } from '../types/auth-context.js';
 import { forgetSignedInUsers } from './auth-cache.js';
@@ -157,14 +158,28 @@ export class AuthService {
   }
 
   /**
-   * The Superadmin's own name, email and phone. Everyone else is updated by whoever manages them
+   * The Superadmin's own name, email, phone and linked employee (so an owner on the staff list gets
+   * My work). Everyone else is updated by whoever manages them
    * (admins by the Superadmin, staff by admins), so only the Superadmin needs this.
    */
   async updateOwnProfile(who: AuthUser, dto: UpdateOwnProfileDto) {
+    const { employeeId, ...fields } = dto;
     const user = await this.prisma.tx(async (tx) => {
-      const u = await tx.user.update({ where: { id: who.userId }, data: dto, include: { role: true } });
+      if (employeeId) {
+        const e = await tx.employee.findUnique({ where: { id: employeeId }, select: { active: true, leftOn: true } });
+        if (!e) throw DomainError.notFound('That employee');
+        if (!e.active || e.leftOn) throw DomainError.badRequest('That employee has left.', { field: 'employeeId' });
+        const taken = await tx.user.findFirst({ where: { employeeId, id: { not: who.userId } }, select: { name: true } });
+        if (taken) throw DomainError.conflict(`That employee already has a login (${taken.name}).`, { field: 'employeeId' });
+      }
+      const before = employeeId === undefined ? undefined : (await tx.user.findUniqueOrThrow({ where: { id: who.userId }, select: { employeeId: true } })).employeeId;
+      const u = await tx.user.update({ where: { id: who.userId }, data: { ...fields, ...(employeeId !== undefined ? { employeeId } : {}) }, include: { role: true } });
       if (!u.email && !u.phone) throw DomainError.badRequest('Keep an email or a phone number to sign in with.');
-      await this.audit.inTx(tx, who, { action: 'profile.updated.self', target: `user:${who.userId}`, detail: { fields: Object.keys(dto) } });
+      await bumpBooksVersion(tx); // users[] in the books (name, email, linked employee)
+      if (Object.keys(fields).length) await this.audit.inTx(tx, who, { action: 'profile.updated.self', target: `user:${who.userId}`, detail: { fields: Object.keys(fields) } });
+      if (employeeId !== undefined && employeeId !== before) {
+        await this.audit.inTx(tx, who, { action: employeeId ? 'user.linked' : 'user.unlinked', target: `user:${who.userId}`, detail: { employeeId: employeeId ?? before } });
+      }
       return u;
     });
     forgetSignedInUsers(); // the name on every cached sign-in of this person
