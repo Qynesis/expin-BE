@@ -40,7 +40,16 @@ export const invoiceDelivery = (db: Db, inv: Invoice): InvoiceDelivery =>
     const dels = (db.deliveries || []).filter((d) => d.invoiceId === inv.id)
     const rets = (db.returns || []).filter((r) => r.invoiceId === inv.id)
     const tracked = tracksDelivery(inv)
-    const lines = inv.lines.map((l): DeliveryLine => {
+    // one row per product: a product sold and also given free on the same bill is delivered as one
+    const merged = new Map<string, { productId: string; qty: number; name?: string; unit?: string; price: number }>()
+    for (const l of inv.lines) {
+      const cur = merged.get(l.productId)
+      // a return is credited at what the dealer paid per unit on the paid line; free goods credit nothing
+      const unit = l.free || !l.qty ? 0 : (l.qty * l.price - (l.discount || 0)) / l.qty
+      if (cur) Object.assign(cur, { qty: cur.qty + l.qty, price: cur.price || unit })
+      else merged.set(l.productId, { productId: l.productId, qty: l.qty, name: l.name, unit: l.unit, price: unit })
+    }
+    const lines = [...merged.values()].map((l): DeliveryLine => {
       const p = byId(db.products, l.productId)
       const qtyOf = (list: typeof dels) => sum(list, (d) => sum(d.lines.filter((x) => x.productId === l.productId), (x) => x.qty))
       const delivered = tracked ? qtyOf(dels.filter((d) => !d.cancelled)) : l.qty

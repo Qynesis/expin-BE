@@ -4,7 +4,7 @@ import type { BusinessTypeId, CustomEntity, Db, DutyKey, FieldDef, FieldType, Es
 
 export const PAYMENT_METHODS = ['Cash', 'Bank transfer', 'bKash', 'Nagad', 'Cheque'] as const
 export const UNITS = ['cartons', 'jars', 'pouches', 'pcs', 'units', 'sets', 'kg', 'litres', 'MT', 'boxes', 'bags', 'drums', 'rolls'] as const
-export const PRODUCT_KINDS: Record<ProductKind, string> = { finished: 'Finished goods', raw: 'Raw material', packaging: 'Packaging' }
+export const PRODUCT_KINDS: Record<ProductKind, string> = { finished: 'Finished goods', raw: 'Raw material', packaging: 'Packaging', gift: 'Gift item' }
 export const PRODUCT_SOURCES: Record<ProductSource, string> = {
   supplier: 'Local supplier',
   import: 'Imported (LC)',

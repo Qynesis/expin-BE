@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { attachments, boolQuery, dateRange, pageFields, payMethod } from '../../../common/ledger.js';
-import { isoDate, name, nonNegativeMoney, positiveMoney, positiveQty, uuid } from '../../../common/validation.js';
+import { isoDate, name, nonNegativeMoney, positiveMoney, positiveQty, qty, uuid } from '../../../common/validation.js';
 
 const blankToUndef = (v: unknown) => (v === '' || v === null ? undefined : v);
 const optUuid = z.preprocess(blankToUndef, uuid.optional());
@@ -33,7 +33,20 @@ export const DealerListQuery = z.object({
 export type DealerListQueryDto = z.infer<typeof DealerListQuery>;
 
 // ------------------------------------------------------------------ bills
-const Line = z.object({ productId: uuid, qty: positiveQty, price: nonNegativeMoney });
+/**
+ * A bill or estimate line (docs 14). `discount` is money off the whole line; `free` gives the line
+ * away (price and discount 0): a replacement for returned or damaged goods, or a gift item.
+ * The rules that need the product (gift item or not, the product's name in the message) are
+ * checked by the service – checkBillLines in domain/bill-lines.ts.
+ */
+const Line = z.object({
+  productId: uuid,
+  qty: positiveQty,
+  price: nonNegativeMoney,
+  discount: z.preprocess(blankToUndef, nonNegativeMoney.optional()),
+  free: z.preprocess(blankToUndef, z.enum(['replacement', 'gift'], { message: 'A free line is a replacement or a gift.' }).optional()),
+  returnId: optUuid,
+});
 const Tax = z.object({
   rateId: optUuid,
   name: z.string().trim().min(1).max(60),
@@ -46,10 +59,12 @@ const Tax = z.object({
 export const OFFICE_COST_KINDS = ['transport', 'cod', 'loading', 'packing', 'other'] as const;
 const OfficeCost = z.object({
   kind: z.enum(OFFICE_COST_KINDS),
+  /** The written cost name / expense head (docs 14): any name, a new one starts a new head. */
+  head: z.string().trim().max(80, 'An expense head has at most 80 characters').optional().transform((v) => v || undefined),
   label: z.string().trim().max(200, 'At most 200 characters').default(''),
   amount: z.number({ message: 'Each company cost needs an amount above zero.' }).refine((n) => n > 0, 'Each company cost needs an amount above zero.').refine((n) => Math.abs(n) <= 1e11, 'Too large'),
   method: z.string().trim().min(1, 'Say how each company cost is paid (Cash, Bank, bKash, Courier deduction…).').max(40),
-});
+}).refine((c) => c.kind !== 'other' || !!c.head || !!c.label, { message: 'Pick an expense head or write a name for each "Other" company cost.', path: ['head'] });
 
 export const InvoiceSchema = z.object({
   dealerId: uuid,
@@ -74,6 +89,18 @@ export const InvoiceSchema = z.object({
   quoteId: optUuid,
 });
 export type InvoiceDto = z.infer<typeof InvoiceSchema>;
+
+/**
+ * PUT /invoices/:id/replacements (docs 14 §4a): the WHOLE list of an approved bill's replacement
+ * lines. `date` is the day for new lines; a line that already existed sends back its own `date`.
+ */
+export const ReplacementsSchema = z.object({
+  date: isoDate,
+  lines: z
+    .array(z.object({ productId: uuid, qty: qty.refine((n) => n >= 0, 'Quantity cannot be negative'), returnId: optUuid, date: z.preprocess(blankToUndef, isoDate.optional()) }))
+    .max(300, 'At most 300 replacement lines'),
+});
+export type ReplacementsDto = z.infer<typeof ReplacementsSchema>;
 
 export const InvoiceListQuery = z.object({
   ...pageFields,

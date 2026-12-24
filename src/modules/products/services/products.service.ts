@@ -14,7 +14,8 @@ import { canSee, levelFor, type PageId } from '../../roles/domain/permissions.js
 import type { AdjustStockDto, ProductDto, ProductListQueryDto, UpdateProductDto } from '../dto/products.dto.js';
 
 /** Raw materials have their own screen; everything else is "Products and stock". */
-const pageOf = (kind: string): PageId => (kind === 'raw' ? 'raw-materials' : 'products');
+/** Raw materials and gift items live on the Raw materials screen (docs 14 §7); the rest on Products. */
+const pageOf = (kind: string): PageId => (kind === 'raw' || kind === 'gift' ? 'raw-materials' : 'products');
 
 /**
  * Products and stock (docs 04 §4.2). Product.stock is a cached total: every change to it writes a
@@ -82,9 +83,9 @@ export class ProductsService {
   }
 
   /** The kinds this person may see: raw materials need the raw-materials screen, the rest need products. */
-  private visibleKinds(who: AuthUser): ('finished' | 'raw' | 'packaging')[] {
+  private visibleKinds(who: AuthUser): ('finished' | 'raw' | 'packaging' | 'gift')[] {
     const can = (kind: string) => levelFor(roleOf(who), who.employeeId, pageOf(kind)) !== 'none';
-    return (['finished', 'packaging', 'raw'] as const).filter(can);
+    return (['finished', 'packaging', 'raw', 'gift'] as const).filter(can);
   }
 
   async list(who: AuthUser, q: ProductListQueryDto) {

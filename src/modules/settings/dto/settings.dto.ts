@@ -20,7 +20,9 @@ export const AccountHeadSchema = z.object({
   code: z.string().trim().max(20).default(''),
   group: z.enum(['expense', 'income']).default('expense'),
   note,
-});
+  /** Offered on bills as a company cost of the sale (docs 14). Ignored unless group = expense. */
+  salesCost: z.boolean().default(false),
+}).transform((h) => ({ ...h, salesCost: h.group === 'expense' && h.salesCost }));
 export type AccountHeadDto = z.infer<typeof AccountHeadSchema>;
 export const ArchiveSchema = z.object({ archived: z.boolean() });
 export type ArchiveDto = z.infer<typeof ArchiveSchema>;

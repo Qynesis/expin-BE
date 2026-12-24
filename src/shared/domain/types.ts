@@ -105,7 +105,8 @@ export interface Category {
   parentId: string | null
 }
 
-export type ProductKind = 'finished' | 'raw' | 'packaging'
+/** gift: items given free to dealers (bags, T-shirts…) – ordered or bought, kept in stock, never sold. */
+export type ProductKind = 'finished' | 'raw' | 'packaging' | 'gift'
 /** Where a product comes from. A product can have more than one source. */
 export type ProductSource = 'supplier' | 'import' | 'factory' | 'workshop'
 /** One material in a recipe: how much of it goes into one unit of the finished product. */
@@ -559,6 +560,17 @@ export interface InvoiceLine {
   productId: string
   qty: number
   price: number
+  /** Money off this line alone (the whole line, not per unit). The bill's own `discount` comes on top. */
+  discount?: number
+  /**
+   * Goods given free on the bill (price 0): a replacement for returned or damaged goods, or a gift item.
+   * They leave stock through Delivery like any line; their cost counts as cost of the sale.
+   */
+  free?: 'replacement' | 'gift'
+  /** replacement: the sales return it makes good, when there is one */
+  returnId?: string
+  /** replacement added after the bill was final: the day it was given (otherwise the bill's date) */
+  date?: ISODate
   /** Copied from the product when the invoice is finalised, so old invoices keep their wording and cost. */
   name?: string
   unit?: string
@@ -577,7 +589,12 @@ export type InvoiceStatus = 'draft' | 'pending' | 'declined' | 'final'
 export type OfficeCostKind = 'transport' | 'cod' | 'loading' | 'packing' | 'other'
 export interface OfficeCost {
   kind: OfficeCostKind
-  /** what it was, e.g. "Truck fare to Agrabad" (the kind's name when empty) */
+  /**
+   * The expense head it is booked under, picked from the heads set up in Expenses (kind `other`).
+   * Missing: the kind's own head, or for `other` the name written in `label`.
+   */
+  head?: string
+  /** what it was, e.g. "Truck fare to Agrabad"; for `other` without a head, the cost's own name */
   label?: string
   amount: number
   /** how the company pays it: Cash, Bank, bKash … or "Courier deduction" when the courier keeps it from the COD */
@@ -1205,6 +1222,8 @@ export interface AccountHead {
   group: 'expense' | 'income'
   note: string
   archived?: boolean
+  /** An expense head offered on invoices as a company cost of the sale. */
+  salesCost?: boolean
 }
 
 /* ---------- regular expenses ---------- */

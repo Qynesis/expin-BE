@@ -139,6 +139,9 @@ export class CorrectionsService {
       if (!r) throw DomainError.notFound('That return');
       await tx.$queryRaw`SELECT id FROM "Invoice" WHERE id = ${r.invoiceId}::uuid FOR UPDATE`;
       const moved = await this.reverseMoves(tx, who, 'SalesReturn', r.id, r.no);
+      // replacements given against it keep their goods; only the link to the return goes (docs 14 §5)
+      await tx.invoiceLine.updateMany({ where: { returnId: id }, data: { returnId: null } });
+      await tx.quoteLine.updateMany({ where: { returnId: id }, data: { returnId: null } });
       await tx.salesReturn.delete({ where: { id } });
       await this.done(tx, who, 'return.removed', `return:${id}`, reason, {
         no: r.no, invoiceId: r.invoiceId, condition: r.condition, credit: r.credit.toString(),

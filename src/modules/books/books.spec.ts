@@ -57,6 +57,23 @@ describe('toDb (tables → the app\'s books)', () => {
     expect(db.openingCash).toBe(1000);
     expect(db.collections[0].date).toBe('2026-11-22');
   });
+  it('docs 14: line discount, free lines with their return and day, sales-cost heads', () => {
+    const t = rows();
+    t.SalesReturn = [{ id: U(20), no: 'RT-4', date: '2026-11-25', invoiceId: U(3), dealerId: U(2), condition: 'damaged', credit: 0, reason: 'Broken', note: '', sample: false, createdAt: '2026-11-25T05:00:00Z' }];
+    t.InvoiceLine = [
+      { id: U(5), invoiceId: U(3), position: 0, productId: U(1), qty: 2, price: 100, discount: 20, free: null, returnId: null, givenOn: null, name: 'Soap', unit: 'ctn', cost: 80 },
+      { id: U(21), invoiceId: U(3), position: 1, productId: U(1), qty: 1, price: 0, discount: 0, free: 'replacement', returnId: U(20), givenOn: '2026-11-26', name: 'Soap', unit: 'ctn', cost: 80 },
+    ];
+    t.InvoiceOfficeCost = [{ id: U(22), invoiceId: U(3), kind: 'other', head: 'Dealer meeting', label: 'lunch', amount: 300, method: 'Cash', expenseId: null, sort: 0 }];
+    t.AccountHead = [{ id: U(23), code: '', name: 'Dealer meeting', group: 'expense', note: '', archived: false, salesCost: true }];
+    const b = toDb(t);
+    expect(b.invoices[0].lines).toEqual([
+      { productId: U(1), qty: 2, price: 100, discount: 20, name: 'Soap', unit: 'ctn', cost: 80 },
+      { productId: U(1), qty: 1, price: 0, free: 'replacement', returnId: 'RT-4', date: '2026-11-26', name: 'Soap', unit: 'ctn', cost: 80 },
+    ]);
+    expect(b.invoices[0].officeCosts).toEqual([{ kind: 'other', head: 'Dealer meeting', label: 'lunch', amount: 300, method: 'Cash' }]);
+    expect(b.accountHeads?.[0].salesCost).toBe(true);
+  });
   it('completes partial trade terms with the app defaults', () => {
     expect(db.imports[0].trade?.payment).toBe('lc-sight');
     expect(db.imports[0].trade?.realisedFc).toBe(50);

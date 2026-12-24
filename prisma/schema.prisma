@@ -85,6 +85,14 @@ enum ProductKind {
   finished
   raw
   packaging
+  /// Items given free to dealers (bags, T-shirts…): stocked like packaging, never sold (docs 14).
+  gift
+}
+
+/// A bill or estimate line given free (docs 14): null on a sold line.
+enum FreeLineKind {
+  replacement
+  gift
 }
 
 enum ProductSource {
@@ -414,35 +422,35 @@ model Company {
 /// A person who signs in, by email or by phone, with the password the Superadmin or an admin set.
 /// Email and phone are each optional but at least one is required (CHECK in prisma/sql/01).
 model User {
-  id                String        @id @default(uuid()) @db.Uuid
+  id                String             @id @default(uuid()) @db.Uuid
   name              String
   /// Stored lower-case.
-  email             String?       @unique
+  email             String?            @unique
   /// Digits only, international form, e.g. 8801711223344.
-  phone             String?       @unique
+  phone             String?            @unique
   passwordHash      String
-  roleId            String        @db.Uuid
-  role              Role          @relation(fields: [roleId], references: [id], onDelete: Restrict)
-  employeeId        String?       @db.Uuid
-  employee          Employee?     @relation(fields: [employeeId], references: [id], onDelete: SetNull)
-  status            AccountStatus @default(active)
+  roleId            String             @db.Uuid
+  role              Role               @relation(fields: [roleId], references: [id], onDelete: Restrict)
+  employeeId        String?            @db.Uuid
+  employee          Employee?          @relation(fields: [employeeId], references: [id], onDelete: SetNull)
+  status            AccountStatus      @default(active)
   holdReason        String?
-  heldAt            DateTime?     @db.Timestamptz(3)
+  heldAt            DateTime?          @db.Timestamptz(3)
   /// Id of the user who placed the hold.
   heldBy            String?
   /// Extra rights the Superadmin gives an admin: 'records.edit', 'records.delete' (common/access.ts).
   /// The Superadmin has them all without a grant; nobody else can hold them.
-  grants            String[]      @default([])
-  failedLogins      Int           @default(0)
-  lockedUntil       DateTime?     @db.Timestamptz(3)
-  lastLoginAt       DateTime?     @db.Timestamptz(3)
-  passwordChangedAt DateTime      @default(now()) @db.Timestamptz(3)
+  grants            String[]           @default([])
+  failedLogins      Int                @default(0)
+  lockedUntil       DateTime?          @db.Timestamptz(3)
+  lastLoginAt       DateTime?          @db.Timestamptz(3)
+  passwordChangedAt DateTime           @default(now()) @db.Timestamptz(3)
   /// Id of the user who created the account (null for the Superadmin, made by the setup script).
   createdBy         String?
   /// Original id from the JSON books (u1, u2…), kept for migration.
   legacyId          String?
-  createdAt         DateTime      @default(now()) @db.Timestamptz(3)
-  updatedAt         DateTime      @updatedAt @db.Timestamptz(3)
+  createdAt         DateTime           @default(now()) @db.Timestamptz(3)
+  updatedAt         DateTime           @updatedAt @db.Timestamptz(3)
   sessions          Session[]
   noticesRead       NotificationRead[]
   passwordResets    PasswordReset[]
@@ -689,13 +697,13 @@ model ProductionMaterial {
  */
 
 model Factory {
-  id        String            @id @default(uuid()) @db.Uuid
-  name      String
-  contact   String            @default("")
-  phone     String            @default("")
-  address   String            @default("")
-  makes     String            @default("")
-  archived  Boolean           @default(false)
+  id           String            @id @default(uuid()) @db.Uuid
+  name         String
+  contact      String            @default("")
+  phone        String            @default("")
+  address      String            @default("")
+  makes        String            @default("")
+  archived     Boolean           @default(false)
   // contact, address and papers (PartyDetails in shared/domain/types.ts)
   altPhone     String?
   email        String?
@@ -709,9 +717,9 @@ model Factory {
   taxNo        String?
   bank         String?
   note         String?
-  legacyId  String?
-  estimates FactoryEstimate[]
-  orders    FactoryOrder[]
+  legacyId     String?
+  estimates    FactoryEstimate[]
+  orders       FactoryOrder[]
 
   @@index([name])
 }
@@ -901,16 +909,16 @@ model MaterialSettlement {
  */
 
 model Supplier {
-  id        String            @id @default(uuid()) @db.Uuid
-  name      String
-  contact   String            @default("")
-  phone     String            @default("")
-  address   String            @default("")
-  goods     String            @default("")
-  terms     SupplierTerms     @default(credit)
-  days      Int               @default(0)
-  opening   Decimal           @default(0) @db.Decimal(14, 2)
-  custom    Json              @default("{}")
+  id           String            @id @default(uuid()) @db.Uuid
+  name         String
+  contact      String            @default("")
+  phone        String            @default("")
+  address      String            @default("")
+  goods        String            @default("")
+  terms        SupplierTerms     @default(credit)
+  days         Int               @default(0)
+  opening      Decimal           @default(0) @db.Decimal(14, 2)
+  custom       Json              @default("{}")
   // contact, address and papers (PartyDetails in shared/domain/types.ts)
   altPhone     String?
   email        String?
@@ -924,10 +932,10 @@ model Supplier {
   taxNo        String?
   bank         String?
   note         String?
-  legacyId  String?
-  products  ProductSupplier[]
-  purchases Purchase[]
-  payments  SupplierPayment[]
+  legacyId     String?
+  products     ProductSupplier[]
+  purchases    Purchase[]
+  payments     SupplierPayment[]
 
   @@index([name])
   @@index([name(ops: raw("gin_trgm_ops"))], type: Gin, map: "supplier_name_trgm")
@@ -1023,13 +1031,13 @@ model Shipment {
   steps       ShipmentStep[]
   customs     CustomsInfo?
   trips       Trip[]
-
-  @@unique([no])
-  @@index([direction])
   /// Transport mode, Incoterm, payment terms, ports, carrier, B/L or AWB, containers, LC details,
   /// export incentive and proceeds (TradeInfo in shared/domain/types.ts). Fields used in queries
   /// (mode, incoterm, payment, lcExpiry, eta) are worth promoting to columns.
-  trade        Json?
+  trade       Json?
+
+  @@unique([no])
+  @@index([direction])
   // foreign keys (Postgres does not index them by itself)
   @@index([productId])
 }
@@ -1049,21 +1057,21 @@ model ShipmentStep {
 }
 
 model ShipmentCost {
-  id         String   @id @default(uuid()) @db.Uuid
-  shipmentId String   @db.Uuid
-  shipment   Shipment @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
-  date       DateTime @db.Date
-  type       String
-  amount     Decimal  @db.Decimal(14, 2)
-  method     String
+  id          String    @id @default(uuid()) @db.Uuid
+  shipmentId  String    @db.Uuid
+  shipment    Shipment  @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  date        DateTime  @db.Date
+  type        String
+  amount      Decimal   @db.Decimal(14, 2)
+  method      String
   /// freight | bank | port | clearance | duty | inland | other
-  group      String   @default("other")
+  group       String    @default("other")
   /// VAT, AT and AIT claimed back: kept out of landed cost.
-  recoverable Boolean @default(false)
-  note       String?
+  recoverable Boolean   @default(false)
+  note        String?
   /// exin-be: a refundable customs deposit (re-export) came back on this day.
-  refundedOn DateTime? @db.Date
-  createdAt  DateTime @default(now()) @db.Timestamptz(3)
+  refundedOn  DateTime? @db.Date
+  createdAt   DateTime  @default(now()) @db.Timestamptz(3)
 
   @@index([date])
   @@index([shipmentId])
@@ -1158,14 +1166,19 @@ model SalesQuote {
 }
 
 model QuoteLine {
-  id        String     @id @default(uuid()) @db.Uuid
-  quoteId   String     @db.Uuid
-  quote     SalesQuote @relation(fields: [quoteId], references: [id], onDelete: Cascade)
+  id        String        @id @default(uuid()) @db.Uuid
+  quoteId   String        @db.Uuid
+  quote     SalesQuote    @relation(fields: [quoteId], references: [id], onDelete: Cascade)
   position  Int
-  productId String     @db.Uuid
-  product   Product    @relation(fields: [productId], references: [id], onDelete: Restrict)
-  qty       Decimal    @db.Decimal(14, 3)
-  price     Decimal    @db.Decimal(14, 2)
+  productId String        @db.Uuid
+  product   Product       @relation(fields: [productId], references: [id], onDelete: Restrict)
+  qty       Decimal       @db.Decimal(14, 3)
+  price     Decimal       @db.Decimal(14, 2)
+  /// Money off this line (the whole line, not per unit). 0 on free lines.
+  discount  Decimal       @default(0) @db.Decimal(14, 2)
+  free      FreeLineKind?
+  /// replacement: the SalesReturn it makes good (a link only, no foreign key).
+  returnId  String?       @db.Uuid
 
   // foreign keys (Postgres does not index them by itself)
   @@index([quoteId])
@@ -1173,39 +1186,39 @@ model QuoteLine {
 }
 
 model Invoice {
-  id              String        @id @default(uuid()) @db.Uuid
+  id              String              @id @default(uuid()) @db.Uuid
   /// Null while a draft; invoicePrefix + Counter('inv') when made final. Never reused.
   no              String?
-  status          InvoiceStatus @default(draft)
-  date            DateTime      @db.Date
-  dealerId        String        @db.Uuid
-  dealer          Dealer        @relation(fields: [dealerId], references: [id], onDelete: Restrict)
-  soldById        String?       @db.Uuid
-  soldBy          Employee?     @relation(fields: [soldById], references: [id], onDelete: SetNull)
+  status          InvoiceStatus       @default(draft)
+  date            DateTime            @db.Date
+  dealerId        String              @db.Uuid
+  dealer          Dealer              @relation(fields: [dealerId], references: [id], onDelete: Restrict)
+  soldById        String?             @db.Uuid
+  soldBy          Employee?           @relation(fields: [soldById], references: [id], onDelete: SetNull)
   terms           DealerTerms
-  discount        Decimal       @default(0) @db.Decimal(14, 2)
+  discount        Decimal             @default(0) @db.Decimal(14, 2)
   /// Cash taken with the bill.
-  received        Decimal       @default(0) @db.Decimal(14, 2)
-  method          String        @default("Cash")
+  received        Decimal             @default(0) @db.Decimal(14, 2)
+  method          String              @default("Cash")
   /// Sum(qty × price) − discount, stored when final so reports need no join.
-  total           Decimal       @default(0) @db.Decimal(14, 2)
+  total           Decimal             @default(0) @db.Decimal(14, 2)
   /// true on every bill made final by this backend: stock leaves on delivery, not on billing.
-  stockOnDelivery Boolean       @default(true)
-  quoteId         String?       @unique @db.Uuid
-  quote           SalesQuote?   @relation(fields: [quoteId], references: [id], onDelete: SetNull)
-  sample          Boolean       @default(false)
-  finalizedAt     DateTime?     @db.Timestamptz(3)
+  stockOnDelivery Boolean             @default(true)
+  quoteId         String?             @unique @db.Uuid
+  quote           SalesQuote?         @relation(fields: [quoteId], references: [id], onDelete: SetNull)
+  sample          Boolean             @default(false)
+  finalizedAt     DateTime?           @db.Timestamptz(3)
   /// Office copy only (with officeCosts): never shown to the dealer.
-  officeNote      String        @default("")
+  officeNote      String              @default("")
   /// Who sent it for approval and when (status pending).
-  submittedById   String?       @db.Uuid
-  submittedAt     DateTime?     @db.Timestamptz(3)
+  submittedById   String?             @db.Uuid
+  submittedAt     DateTime?           @db.Timestamptz(3)
   /// The admin who approved or declined it, when, and the note / decline reason.
-  decidedById     String?       @db.Uuid
-  decidedAt       DateTime?     @db.Timestamptz(3)
-  decisionNote    String        @default("")
-  createdAt       DateTime      @default(now()) @db.Timestamptz(3)
-  updatedAt       DateTime      @updatedAt @db.Timestamptz(3)
+  decidedById     String?             @db.Uuid
+  decidedAt       DateTime?           @db.Timestamptz(3)
+  decisionNote    String              @default("")
+  createdAt       DateTime            @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime            @updatedAt @db.Timestamptz(3)
   lines           InvoiceLine[]
   officeCosts     InvoiceOfficeCost[]
   expenses        Expense[]
@@ -1231,6 +1244,8 @@ model InvoiceOfficeCost {
   invoice   Invoice        @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
   kind      OfficeCostKind
   label     String         @default("")
+  /// The expense head written or picked on the bill (docs 14); null: the kind's built-in head.
+  head      String?
   amount    Decimal        @db.Decimal(14, 2)
   /// Cash, Bank, bKash … or "Courier deduction"
   method    String
@@ -1242,18 +1257,26 @@ model InvoiceOfficeCost {
 }
 
 model InvoiceLine {
-  id        String   @id @default(uuid()) @db.Uuid
-  invoiceId String   @db.Uuid
-  invoice   Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  id        String        @id @default(uuid()) @db.Uuid
+  invoiceId String        @db.Uuid
+  invoice   Invoice       @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
   position  Int
-  productId String   @db.Uuid
-  product   Product  @relation(fields: [productId], references: [id], onDelete: Restrict)
-  qty       Decimal  @db.Decimal(14, 3)
-  price     Decimal  @db.Decimal(14, 2)
+  productId String        @db.Uuid
+  product   Product       @relation(fields: [productId], references: [id], onDelete: Restrict)
+  qty       Decimal       @db.Decimal(14, 3)
+  price     Decimal       @db.Decimal(14, 2)
+  /// Money off this line (the whole line, not per unit). 0 on free lines (docs 14).
+  discount  Decimal       @default(0) @db.Decimal(14, 2)
+  /// null = sold; replacement / gift = given free (price 0), cost still counts as cost of the sale.
+  free      FreeLineKind?
+  /// replacement: the SalesReturn it makes good (a link only, no foreign key).
+  returnId  String?       @db.Uuid
+  /// replacement added after approval: the day it was given (the API's `date`).
+  givenOn   DateTime?     @db.Date
   /// Frozen from the product when the bill is made final, so old bills keep their wording and profit.
   name      String?
   unit      String?
-  cost      Decimal? @db.Decimal(14, 2)
+  cost      Decimal?      @db.Decimal(14, 2)
 
   @@index([invoiceId])
   @@index([productId])
@@ -1537,52 +1560,52 @@ model Advance {
 }
 
 model Employee {
-  id           String        @id @default(uuid()) @db.Uuid
-  name         String
-  phone        String        @default("")
+  id             String        @id @default(uuid()) @db.Uuid
+  name           String
+  phone          String        @default("")
   /// Job title shown on screens (not the access role).
-  jobTitle     String        @default("")
-  payType      PayType
-  salary       Decimal       @default(0) @db.Decimal(14, 2)
+  jobTitle       String        @default("")
+  payType        PayType
+  salary         Decimal       @default(0) @db.Decimal(14, 2)
   /// Commission percent for sales staff.
-  rate         Decimal       @default(0) @db.Decimal(6, 3)
-  commissionOn CommissionOn  @default(sales)
-  joined       DateTime      @db.Date
-  salesTarget  Decimal?      @db.Decimal(14, 2)
-  kind         StaffKind     @default(staff)
-  department   String        @default("")
-  address      String        @default("")
-  nid          String        @default("")
-  emergency    String        @default("")
-  note         String        @default("")
+  rate           Decimal       @default(0) @db.Decimal(6, 3)
+  commissionOn   CommissionOn  @default(sales)
+  joined         DateTime      @db.Date
+  salesTarget    Decimal?      @db.Decimal(14, 2)
+  kind           StaffKind     @default(staff)
+  department     String        @default("")
+  address        String        @default("")
+  nid            String        @default("")
+  emergency      String        @default("")
+  note           String        @default("")
   /// Daily pay
-  dailyRate    Decimal?      @db.Decimal(14, 2)
+  dailyRate      Decimal?      @db.Decimal(14, 2)
   /// Contract pay
-  contractAmount Decimal?    @db.Decimal(14, 2)
-  contractStart  DateTime?   @db.Date
-  contractEnd    DateTime?   @db.Date
+  contractAmount Decimal?      @db.Decimal(14, 2)
+  contractStart  DateTime?     @db.Date
+  contractEnd    DateTime?     @db.Date
   contractWork   String?
-  active       Boolean       @default(true)
-  leftOn       DateTime?     @db.Date
+  active         Boolean       @default(true)
+  leftOn         DateTime?     @db.Date
   /// [{ label, value }]: details only this person has.
-  extra        Json          @default("[]")
+  extra          Json          @default("[]")
   /// Values of the company's employee custom fields.
-  custom       Json          @default("{}")
-  legacyId     String?
-  history      JobEvent[]
-  workDays     WorkDay[]
+  custom         Json          @default("{}")
+  legacyId       String?
+  history        JobEvent[]
+  workDays       WorkDay[]
   /// First workplace; later moves are StaffTransfer rows.
-  placeId      String?       @db.Uuid
+  placeId        String?       @db.Uuid
   /// Line manager: their reports go to this employee too.
-  managerId    String?       @db.Uuid
-  users        User[]
-  dealers      Dealer[]
-  quotes       SalesQuote[]
-  invoices     Invoice[]
-  collections  Collection[]
-  vehicles     Vehicle[]
-  advances     Advance[]
-  payrollLines PayrollLine[]
+  managerId      String?       @db.Uuid
+  users          User[]
+  dealers        Dealer[]
+  quotes         SalesQuote[]
+  invoices       Invoice[]
+  collections    Collection[]
+  vehicles       Vehicle[]
+  advances       Advance[]
+  payrollLines   PayrollLine[]
 
   @@index([name])
 }
@@ -1648,13 +1671,13 @@ model FixedAsset {
 
 /// One month's depreciation of one asset. Unique per asset and month.
 model AssetDepreciation {
-  id       String     @id @default(uuid()) @db.Uuid
-  assetId  String     @db.Uuid
-  asset    FixedAsset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+  id      String     @id @default(uuid()) @db.Uuid
+  assetId String     @db.Uuid
+  asset   FixedAsset @relation(fields: [assetId], references: [id], onDelete: Cascade)
   /// 'YYYY-MM'.
-  month    String     @db.Char(7)
-  date     DateTime   @db.Date
-  amount   Decimal    @db.Decimal(14, 2)
+  month   String     @db.Char(7)
+  date    DateTime   @db.Date
+  amount  Decimal    @db.Decimal(14, 2)
 
   @@unique([assetId, month])
   @@index([month])
@@ -1801,13 +1824,15 @@ model ChangeNote {
 /// ---------- account heads and regular expenses ----------
 
 model AccountHead {
-  id       String  @id @default(uuid()) @db.Uuid
-  code     String
-  name     String
+  id        String  @id @default(uuid()) @db.Uuid
+  code      String
+  name      String
   /// 'expense' | 'income'.
-  group    String
-  note     String  @default("")
-  archived Boolean @default(false)
+  group     String
+  note      String  @default("")
+  archived  Boolean @default(false)
+  /// An expense head offered on bills as a company cost of the sale (docs 14).
+  salesCost Boolean @default(false)
 
   @@unique([name])
 }
@@ -2061,15 +2086,15 @@ model WorkDay {
 
 /// Goods moved between two of our warehouses.
 model StockTransfer {
-  id       String   @id @default(uuid()) @db.Uuid
-  number   String
-  date     DateTime @db.Date
-  fromId   String   @db.Uuid
-  toId     String   @db.Uuid
-  note     String   @default("")
-  by       String   @default("")
+  id     String   @id @default(uuid()) @db.Uuid
+  number String
+  date   DateTime @db.Date
+  fromId String   @db.Uuid
+  toId   String   @db.Uuid
+  note   String   @default("")
+  by     String   @default("")
   /// [{ productId, qty }]
-  lines    Json
+  lines  Json
 
   @@unique([number])
   @@index([date])
@@ -2123,19 +2148,19 @@ enum PlaceKind {
 
 /// Where people work. A person's posting on a day is their latest transfer on or before it.
 model WorkPlace {
-  id       String    @id @default(uuid()) @db.Uuid
-  name     String
-  kind     PlaceKind
-  region   String    @default("")
-  area     String    @default("")
-  address  String    @default("")
-  headId   String?   @db.Uuid
-  headName String?
-  phone    String    @default("")
-  hours    String    @default("")
-  note     String    @default("")
-  siteId   String?   @db.Uuid
-  archived Boolean   @default(false)
+  id        String    @id @default(uuid()) @db.Uuid
+  name      String
+  kind      PlaceKind
+  region    String    @default("")
+  area      String    @default("")
+  address   String    @default("")
+  headId    String?   @db.Uuid
+  headName  String?
+  phone     String    @default("")
+  hours     String    @default("")
+  note      String    @default("")
+  siteId    String?   @db.Uuid
+  archived  Boolean   @default(false)
   /// exin-be: check-in geofence and hours (late = after startTime + graceMin).
   lat       Float?
   lng       Float?
@@ -2148,20 +2173,20 @@ model WorkPlace {
 
 /// An order moving someone to another workplace from a date.
 model StaffTransfer {
-  id         String    @id @default(uuid()) @db.Uuid
+  id         String   @id @default(uuid()) @db.Uuid
   number     String
-  employeeId String    @db.Uuid
-  fromId     String?   @db.Uuid
-  toId       String    @db.Uuid
-  date       DateTime  @db.Date
-  orderNo    String    @default("")
+  employeeId String   @db.Uuid
+  fromId     String?  @db.Uuid
+  toId       String   @db.Uuid
+  date       DateTime @db.Date
+  orderNo    String   @default("")
   reason     String
   newRole    String?
-  allowance  Decimal?  @db.Decimal(14, 2)
-  note       String    @default("")
+  allowance  Decimal? @db.Decimal(14, 2)
+  note       String   @default("")
   by         String
-  at         DateTime  @db.Timestamptz(3)
-  cancelled  Boolean   @default(false)
+  at         DateTime @db.Timestamptz(3)
+  cancelled  Boolean  @default(false)
 
   @@unique([number])
   @@index([employeeId, date])
@@ -2186,21 +2211,21 @@ enum ReportStatus {
 
 /// A written report from an employee to their manager and the office.
 model WorkReport {
-  id          String       @id @default(uuid()) @db.Uuid
+  id          String        @id @default(uuid()) @db.Uuid
   number      String
-  employeeId  String       @db.Uuid
+  employeeId  String        @db.Uuid
   kind        ReportKind
-  fromDate    DateTime     @db.Date
-  toDate      DateTime     @db.Date
+  fromDate    DateTime      @db.Date
+  toDate      DateTime      @db.Date
   title       String
   body        String
   /// [{ id, name, type, size }] of StoredFile rows.
-  attachments Json         @default("[]")
-  status      ReportStatus @default(submitted)
-  submittedAt DateTime     @db.Timestamptz(3)
-  version     Int          @default(1)
+  attachments Json          @default("[]")
+  status      ReportStatus  @default(submitted)
+  submittedAt DateTime      @db.Timestamptz(3)
+  version     Int           @default(1)
   reviewedBy  String?
-  reviewedAt  DateTime?    @db.Timestamptz(3)
+  reviewedAt  DateTime?     @db.Timestamptz(3)
   replies     ReportReply[]
 
   @@unique([number])

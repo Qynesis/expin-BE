@@ -23,6 +23,6 @@ GROUP BY p.id, p.stock;
 -- daily sales facts (mirrors saleFacts() in shared/domain/calc/sales.ts)
 CREATE VIEW v_sale_facts AS
 SELECT i.date, i.id AS "invoiceId", i."dealerId", i."soldById",
-       l."productId", l.qty, l.price, l.qty * l.price AS amount, l.qty * COALESCE(l.cost, 0) AS cost
+       l."productId", l.qty, l.price, l.qty * l.price - l.discount AS amount, l.qty * COALESCE(l.cost, 0) AS cost
 FROM "Invoice" i JOIN "InvoiceLine" l ON l."invoiceId" = i.id
 WHERE i.status = 'final' AND NOT i.sample;

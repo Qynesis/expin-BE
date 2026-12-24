@@ -20,6 +20,7 @@ import { PrismaService } from '../../../infra/prisma/prisma.service.js';
 import { addSampleDelivery, hasSampleDelivery, SAMPLE_DEALER_ID } from '../../../shared/domain/sampleDelivery.js';
 import { sampleParcels } from '../../../shared/domain/sampleParcels.js';
 import { todayISO } from '../../../shared/domain/format.js';
+import { lineAmount } from '../../../shared/domain/calc/dealers.js';
 import type { Db } from '../../../shared/domain/types.js';
 import type { AuthUser } from '../../auth/types/auth-context.js';
 import { BooksService } from '../../books/books.service.js';
@@ -60,12 +61,12 @@ export class SamplesService {
       });
       const invoiceId = new Map<string, string>();
       for (const b of bills) {
-        const total = b.lines.reduce((s, l) => s + l.qty * l.price, 0) - b.discount;
+        const total = b.lines.reduce((s, l) => s + lineAmount(l), 0) - b.discount;
         const inv = await tx.invoice.create({
           data: {
             no: b.id, status: 'final', date: toDbDate(b.date), dealerId: dl.id, terms: 'credit', discount: d(0), received: d(0), method: 'Cash', total: d(total),
             stockOnDelivery: true, sample: true, finalizedAt: new Date(),
-            lines: { create: b.lines.map((l, i) => ({ position: i, productId: l.productId, qty: d(l.qty), price: d(l.price), name: l.name ?? null, unit: l.unit ?? null, cost: l.cost == null ? null : d(l.cost) })) },
+            lines: { create: b.lines.map((l, i) => ({ position: i, productId: l.productId, qty: d(l.qty), price: d(l.price), discount: d(l.discount ?? 0), free: l.free ?? null, name: l.name ?? null, unit: l.unit ?? null, cost: l.cost == null ? null : d(l.cost) })) },
           },
         });
         invoiceId.set(b.id, inv.id);
@@ -101,7 +102,14 @@ export class SamplesService {
       const ids = bills.map((b) => b.id);
       // lines cascade with their parents
       const del = await tx.delivery.deleteMany({ where: { OR: [{ invoiceId: { in: ids } }, { sample: true }] } });
-      const ret = await tx.salesReturn.deleteMany({ where: { OR: [{ invoiceId: { in: ids } }, { sample: true }] } });
+      const retWhere = { OR: [{ invoiceId: { in: ids } }, { sample: true }] };
+      const retIds = (await tx.salesReturn.findMany({ where: retWhere, select: { id: true } })).map((r) => r.id);
+      // a real bill's replacement may point to a sample return: keep the line, drop the link
+      if (retIds.length) {
+        await tx.invoiceLine.updateMany({ where: { returnId: { in: retIds } }, data: { returnId: null } });
+        await tx.quoteLine.updateMany({ where: { returnId: { in: retIds } }, data: { returnId: null } });
+      }
+      const ret = await tx.salesReturn.deleteMany({ where: retWhere });
       await tx.collection.deleteMany({ where: { invoiceId: { in: ids } } });
       const inv = await tx.invoice.deleteMany({ where: { id: { in: ids } } });
       await tx.dealer.deleteMany({ where: { sample: true, invoices: { none: {} } } });

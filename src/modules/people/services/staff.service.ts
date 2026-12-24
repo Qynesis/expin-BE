@@ -227,7 +227,7 @@ export class StaffService {
       // net sales (after discount, inclusive taxes taken out) on real final bills of the month
       this.prisma.$queryRaw<{ soldById: string; net: Prisma.Decimal; received: Prisma.Decimal }[]>`
         SELECT i."soldById",
-          SUM((SELECT COALESCE(SUM(l.qty * l.price), 0) FROM "InvoiceLine" l WHERE l."invoiceId" = i.id) - i.discount
+          SUM((SELECT COALESCE(SUM(l.qty * l.price - l.discount), 0) FROM "InvoiceLine" l WHERE l."invoiceId" = i.id) - i.discount
               - (SELECT COALESCE(SUM(t.amount), 0) FROM "InvoiceTax" t WHERE t."invoiceId" = i.id AND t.inclusive)) AS net,
           SUM(i.received) AS received
         FROM "Invoice" i WHERE i.status = 'final' AND NOT i.sample AND i."soldById" IS NOT NULL AND i.date BETWEEN ${from} AND ${to}

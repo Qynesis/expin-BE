@@ -1,7 +1,8 @@
 /**
  * Bill totals and the dealer ledger – the app's calc/dealers.ts, in Decimal. Pure.
  *
- *   base     = Σ qty × price − discount
+ *   line     = qty × price − line discount       (free lines: price 0, discount 0 → 0)
+ *   base     = Σ line − bill discount
  *   net      = base ÷ (1 + Σ inclusive rates)   (= base when no tax is inclusive)
  *   each tax = net × rate, rounded to the paisa
  *   total    = base + exclusive taxes           (what the dealer pays: dues, cashbook, courier COD)
@@ -9,10 +10,12 @@
  */
 import { d, round2, type Dec, type DecInput } from '../../../common/money.js';
 
-export interface BillLine { qty: DecInput; price: DecInput }
+export interface BillLine { qty: DecInput; price: DecInput; discount?: DecInput | null }
 export interface BillTax { name: string; kind: string; rate: DecInput; inclusive: boolean; rateId?: string | null }
 
-export const subtotal = (lines: readonly BillLine[]): Dec => lines.reduce((a, l) => a.plus(d(l.qty).times(d(l.price))), d(0));
+/** What one line comes to: quantity × price, less the line's own discount (calc/dealers.ts lineAmount). */
+export const lineAmount = (l: BillLine): Dec => d(l.qty).times(d(l.price)).minus(d(l.discount ?? 0));
+export const subtotal = (lines: readonly BillLine[]): Dec => lines.reduce((a, l) => a.plus(lineAmount(l)), d(0));
 
 export function taxLines(lines: readonly BillLine[], discount: DecInput, taxes: readonly BillTax[]) {
   if (!taxes.length) return [] as (BillTax & { amount: Dec })[];

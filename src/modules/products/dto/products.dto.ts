@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { isoDate, name, nonNegativeMoney, note, qty, uuid } from '../../../common/validation.js';
 
-const KINDS = ['finished', 'raw', 'packaging'] as const;
+/** gift: items given free to dealers (docs 14) – stocked, bought or ordered, never sold. */
+const KINDS = ['finished', 'raw', 'packaging', 'gift'] as const;
 const SOURCES = ['supplier', 'import', 'factory', 'workshop'] as const;
 const blankToNull = (v: unknown) => (v === '' ? null : v);
 

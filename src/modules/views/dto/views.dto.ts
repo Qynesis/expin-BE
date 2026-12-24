@@ -20,7 +20,7 @@ export const SourceKindParam = z.enum(['supplier', 'factory', 'import']);
 /** a supplier/factory uuid, or for imports the overseas supplier's name */
 export const SourceIdParam = z.string().trim().min(1).max(200);
 
-export const ProductOverviewQuery = z.object({ kind: z.enum(['finished', 'raw', 'packaging', 'materials']).optional(), days: z.coerce.number().int().min(7).max(365).default(90) });
+export const ProductOverviewQuery = z.object({ kind: z.enum(['finished', 'raw', 'packaging', 'gift', 'materials']).optional(), days: z.coerce.number().int().min(7).max(365).default(90) });
 export type ProductOverviewQueryDto = z.infer<typeof ProductOverviewQuery>;
 
 export const MonthQuery = z.object({ month: month.optional() });
@@ -41,7 +41,7 @@ export const ReturnsWindowQuery = z.object({ days: z.coerce.number().int().refin
 
 /** GET /raw-materials/overview – the Raw materials screen: the same filters the screen offers. */
 export const RawMaterialsQuery = z.object({
-  kind: z.enum(['all', 'raw', 'packaging', 'low', 'archived']).default('all'),
+  kind: z.enum(['all', 'raw', 'packaging', 'gift', 'low', 'archived']).default('all'),
   source: z.enum(['import', 'supplier', 'factory', 'workshop']).optional(),
   categoryId: z.string().trim().max(60).optional(),
   q: z.string().trim().max(100).optional(),

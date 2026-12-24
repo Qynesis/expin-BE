@@ -4,8 +4,8 @@ import { uuid } from '../../../common/validation.js';
 import { Ctx } from '../../auth/decorators/auth.decorators.js';
 import type { AuthUser } from '../../auth/types/auth-context.js';
 import {
-  ApproveSchema, DeclineSchema, InvoiceListQuery, InvoiceSchema, QuoteListQuery, QuoteSchema, QuoteStatusSchema,
-  type ApproveDto, type DeclineDto, type InvoiceDto, type InvoiceListQueryDto, type QuoteDto, type QuoteListQueryDto, type QuoteStatusDto,
+  ApproveSchema, DeclineSchema, InvoiceListQuery, InvoiceSchema, QuoteListQuery, QuoteSchema, QuoteStatusSchema, ReplacementsSchema,
+  type ApproveDto, type DeclineDto, type InvoiceDto, type InvoiceListQueryDto, type QuoteDto, type QuoteListQueryDto, type QuoteStatusDto, type ReplacementsDto,
 } from '../dto/sales.dto.js';
 import { InvoicesService } from '../services/invoices.service.js';
 
@@ -18,7 +18,9 @@ const idOrNo = z.string().trim().min(1).max(60);
  * GET    /api/v1/invoices                ?status(draft|pending|declined|final)&mine&dealerId&soldById&pending&sample&from&to&q&page&size  (+ totalAmount)
  * GET    /api/v1/invoices/:idOrNo        lines, taxes, deliveries, returns, collections, toGo, deliveryStatus, due
  * POST   /api/v1/invoices                { dealerId, date, lines, taxes, discount, received, method, final (admins), submit, officeCosts, officeNote, deliverNow?, quoteId? }
+ *                                         lines[]: { productId, qty, price, discount?, free?: replacement|gift, returnId? }  officeCosts[]: { kind, head?, label, amount, method }
  * PUT    /api/v1/invoices/:id            while draft, pending or declined (409 once final)
+ * PUT    /api/v1/invoices/:id/replacements  sell or deliveries edit: { date, lines: [{ productId, qty, returnId?, date? }] } – the whole list (docs 14 §4a)
  * POST   /api/v1/invoices/:id/approve    admins: { date, note? } pending → final (docs 11)
  * POST   /api/v1/invoices/:id/decline    admins: { reason } pending → declined
  * DELETE /api/v1/invoices/:id            draft/pending/declined; a final bill only with records.delete + ?reason=
@@ -63,6 +65,12 @@ export class InvoicesController {
   @HttpCode(200)
   decline(@Ctx() who: AuthUser, @Param('id', { schema: uuid }) id: string, @Body({ schema: DeclineSchema }) dto: DeclineDto) {
     return this.svc.decline(who, id, dto);
+  }
+
+  /** docs 14 §4a: the whole list of an approved bill's replacement lines. Answer: the bill. */
+  @Put('invoices/:id/replacements')
+  replacements(@Ctx() who: AuthUser, @Param('id', { schema: uuid }) id: string, @Body({ schema: ReplacementsSchema }) dto: ReplacementsDto) {
+    return this.svc.saveReplacements(who, id, dto);
   }
 
   @Delete('invoices/:id')

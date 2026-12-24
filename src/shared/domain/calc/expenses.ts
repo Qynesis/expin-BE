@@ -8,7 +8,7 @@
  */
 import { EXPENSE_HEADS } from '../catalog.js'
 import { addDays, addMonths, fmonth, fdate, todayISO } from '../format.js'
-import type { Db, ExpenseAccount, ExpenseEntry, ExpenseFrequency, ISODate } from '../types.js'
+import type { Db, ExpenseAccount, ExpenseEntry, ExpenseFrequency, ISODate, OfficeCost, OfficeCostKind } from '../types.js'
 import { memo, sum } from './common.js'
 
 export const FREQUENCIES: Record<ExpenseFrequency, string> = {
@@ -106,6 +106,65 @@ export const expenseRows = (db: Db, from: ISODate, to: ISODate): ExpenseRow[] =>
         if (c.date < from) continue
         rows.push({ id: `${a.id}:${c.period}`, date: c.date, head: a.head, details: `${a.name} · ${c.label}`, amount: c.amount, kind: 'regular', method: '', accountId: a.id })
       }
+    }
+    return rows.sort((x, y) => (x.date === y.date ? 0 : x.date < y.date ? 1 : -1))
+  })
+
+/** The expense head each kind of company cost on a sale is booked under. */
+export const OFFICE_COST_HEAD: Record<OfficeCostKind, string> = {
+  transport: 'Delivery transport', cod: 'COD collection charge', loading: 'Loading and unloading', packing: 'Packing', other: 'Other sales cost',
+}
+/** The head a sale's company cost is booked under: the head picked from Expenses, its kind's head, or the name written for "other". */
+export const officeCostHead = (c: OfficeCost): string => c.head?.trim() || (c.kind === 'other' && c.label?.trim()) || OFFICE_COST_HEAD[c.kind] || OFFICE_COST_HEAD.other
+/** The detail written next to the head (the label, unless the label already is the head). */
+export const officeCostWhat = (c: OfficeCost): string => (c.kind === 'other' && !c.head?.trim() ? '' : c.label?.trim() || '')
+/**
+ * The heads offered on an invoice as company costs of the sale: the built-in ones (kinds) and every
+ * expense head marked "sales cost" under Expenses → Heads.
+ */
+export const salesCostHeads = (db: Db): { kind: OfficeCostKind; head?: string; name: string }[] => [
+  ...(Object.keys(OFFICE_COST_HEAD) as OfficeCostKind[]).filter((k) => k !== 'other').map((k) => ({ kind: k, name: OFFICE_COST_HEAD[k] })),
+  ...(db.accountHeads || []).filter((h) => h.group === 'expense' && h.salesCost && !h.archived).map((h) => ({ kind: 'other' as const, head: h.name, name: h.name })),
+]
+/** Every head a sale's costs have been booked under, built-in or picked: what Expenses → Sales costs groups by. */
+export const isSalesCostHead = (db: Db, head: string) => salesCostHeads(db).some((h) => h.name === head)
+
+/** One line of the sales-cost report: a company cost booked from a bill, or goods given free on it (at cost). */
+export interface SalesCostRow {
+  id: string
+  date: ISODate
+  invoiceId: string
+  dealerId: string
+  head: string
+  details: string
+  amount: number
+  /** expense: money paid (in the cashbook) · free: replacement or gift goods, valued at cost (in cost of sales) */
+  source: 'expense' | 'free'
+  method: string
+}
+/**
+ * Expenses → Sales costs: every company cost booked from a final bill between two dates, plus the
+ * replacements and gifts given on those bills at their cost. The free goods are not cash expenses –
+ * they already count in the cost of the sale – so the report shows them apart.
+ */
+export const salesCostRows = (db: Db, from: ISODate, to: ISODate): SalesCostRow[] =>
+  memo(db, `salesCost:${from}:${to}`, () => {
+    const bills = new Map(db.invoices.filter((i) => i.status === 'final' && !i.sample).map((i) => [i.id, i]))
+    const rows: SalesCostRow[] = db.expenses.filter((e) => e.invoiceId && e.date >= from && e.date <= to).map((e) => ({
+      id: e.id, date: e.date, invoiceId: e.invoiceId!, dealerId: bills.get(e.invoiceId!)?.dealerId || '', head: e.head, details: e.details, amount: e.amount, source: 'expense' as const, method: e.method,
+    }))
+    for (const inv of bills.values()) {
+      inv.lines.forEach((l, i) => {
+        // a replacement added later counts on the day it was given
+        const day = l.date || inv.date
+        if (!l.free || day < from || day > to) return
+        const p = db.products.find((x) => x.id === l.productId)
+        rows.push({
+          id: `${inv.id}:${i}`, date: day, invoiceId: inv.id, dealerId: inv.dealerId, head: l.free === 'gift' ? 'Dealer gift' : 'Product replacement',
+          details: `Bill ${inv.id} · ${l.qty} ${l.unit || p?.unit || ''} ${l.name || p?.name || ''}`.replace(/\s+/g, ' ').trim(),
+          amount: Math.round(l.qty * (l.cost ?? p?.cost ?? 0) * 100) / 100, source: 'free', method: 'From stock',
+        })
+      })
     }
     return rows.sort((x, y) => (x.date === y.date ? 0 : x.date < y.date ? 1 : -1))
   })

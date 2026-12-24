@@ -99,7 +99,14 @@ export function toDb(t: BookRows): Db {
   for (const r of t.Shipment) if (r.direction === 'import' && r.productId) (importsOf.get(r.productId) ?? importsOf.set(r.productId, new Set()).get(r.productId)!).add(r.party);
 
   const lines = (rows: Row[] | undefined) =>
-    (rows ?? []).sort((a, b) => num(a.position) - num(b.position)).map((l) => clean({ productId: l.productId, qty: num(l.qty), price: num(l.price), name: o(l.name), unit: o(l.unit), cost: onum(l.cost) }));
+    (rows ?? []).sort((a, b) => num(a.position) - num(b.position)).map((l) =>
+      clean({
+        productId: l.productId, qty: num(l.qty), price: num(l.price),
+        // docs 14: discount only when > 0; free lines, the return a replacement makes good, the day a later replacement was given
+        discount: num(l.discount) > 0 ? num(l.discount) : undefined, free: o(l.free), returnId: oid(l.returnId), date: oday(l.givenOn),
+        name: o(l.name), unit: o(l.unit), cost: onum(l.cost),
+      }),
+    );
 
   const seq = Object.fromEntries(t.Counter.map((r) => [r.key, num(r.next)]));
 
@@ -173,7 +180,7 @@ export function toDb(t: BookRows): Db {
       taxes: (iTaxes.get(r.id) ?? []).map((x) => clean({ rateId: o(x.rateId), name: x.name, kind: x.kind, rate: num(x.rate), inclusive: !!x.inclusive })),
       // office copy (docs 11): masked for people who neither see costs nor approve (books-mask.ts)
       officeCosts: iCosts.has(r.id)
-        ? (iCosts.get(r.id) ?? []).sort((a, b) => num(a.sort) - num(b.sort)).map((x) => clean({ kind: x.kind, label: x.label || undefined, amount: num(x.amount), method: x.method }))
+        ? (iCosts.get(r.id) ?? []).sort((a, b) => num(a.sort) - num(b.sort)).map((x) => clean({ kind: x.kind, head: o(x.head), label: x.label || undefined, amount: num(x.amount), method: x.method }))
         : undefined,
       officeNote: r.officeNote || undefined,
       approval: r.submittedById || r.decidedById
@@ -354,7 +361,7 @@ export function toDb(t: BookRows): Db {
     taxRates: t.TaxRate.map((r) => ({ id: r.id, name: r.name, kind: r.kind, rate: num(r.rate), appliesTo: r.appliesTo, active: r.active, note: r.note })),
     taxPayments: t.TaxPayment.map((r) => clean({ id: r.id, date: day(r.date), ts: ts(r), kind: r.kind, period: r.period, amount: num(r.amount), method: r.method, ref: r.ref, note: r.note, attachments: o(r.attachments) })),
     changeNotes: t.ChangeNote.map((r) => clean({ id: r.id, date: day(r.date), ts: ts(r), area: r.area, subject: r.subject, from: o(r.from), to: o(r.to), note: r.note, by: r.by, effective: oday(r.effective) })),
-    accountHeads: t.AccountHead.map((r) => clean({ id: r.id, code: r.code, name: r.name, group: r.group, note: r.note, archived: r.archived || undefined })),
+    accountHeads: t.AccountHead.map((r) => clean({ id: r.id, code: r.code, name: r.name, group: r.group, note: r.note, archived: r.archived || undefined, salesCost: r.salesCost || undefined })),
     expenseAccounts: t.ExpenseAccount.map((r) => clean({ id: r.id, name: r.name, head: r.head, party: r.party, phone: r.phone, frequency: r.frequency, amount: num(r.amount), start: day(r.start), end: oday(r.end), note: r.note, active: r.active })),
     expenseEntries: t.ExpenseEntry.map((r) => clean({ id: r.id, date: day(r.date), ts: ts(r), accountId: r.accountId, kind: r.kind, period: o(r.period), amount: num(r.amount), method: r.method, note: r.note, attachments: o(r.attachments) })),
     parcels,

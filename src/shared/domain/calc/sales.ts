@@ -6,7 +6,7 @@
 import { addDays, addMonths, daysInMonth, fday, fmonth, monShort, todayISO } from '../format.js'
 import type { Db, DealerTerms, ISODate, MonthKey } from '../types.js'
 import { byId, memo, sum } from './common.js'
-import { invNet } from './dealers.js'
+import { invNet, lineAmount } from './dealers.js'
 
 export type Grain = 'day' | 'month' | 'year'
 
@@ -30,12 +30,12 @@ export const saleFacts = (db: Db): SaleFact[] =>
       // sample bills only demonstrate the delivery section; they are not sales
       .filter((i) => i.status === 'final' && !i.sample)
       .map((i): SaleFact => {
-        const sub = sum(i.lines, (l) => l.qty * l.price)
+        const sub = sum(i.lines, lineAmount)
         // spread the discount over the lines in proportion, so product totals add up to the invoice
         const k = sub > 0 ? invNet(i) / sub : 1
         const lines = i.lines.map((l) => {
           const p = byId(db.products, l.productId)
-          return { productId: l.productId, name: l.name || p?.name || 'Product', unit: l.unit || p?.unit || '', qty: l.qty, amount: Math.round(l.qty * l.price * k), cost: l.qty * (l.cost ?? p?.cost ?? 0) }
+          return { productId: l.productId, name: l.name || p?.name || 'Product', unit: l.unit || p?.unit || '', qty: l.qty, amount: Math.round(lineAmount(l) * k), cost: l.qty * (l.cost ?? p?.cost ?? 0) }
         })
         // sales are counted without VAT: the tax belongs to the government
         const total = invNet(i)

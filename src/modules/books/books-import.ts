@@ -133,7 +133,7 @@ export function fromDb(input: Db): { rows: ImportRows; counters: Record<string, 
   }
   for (const i of db.investors ?? []) put('Investor', { id: ids.id(i.id), name: i.name, phone: i.phone ?? '', address: i.address ?? '', note: i.note ?? '', joined: i.joined, status: i.status ?? 'active' });
   for (const t of db.taxRates ?? []) put('TaxRate', { id: ids.id(t.id), name: t.name, kind: t.kind, rate: t.rate, appliesTo: t.appliesTo ?? 'sales', active: t.active !== false, note: t.note ?? '' });
-  for (const h of db.accountHeads ?? []) put('AccountHead', { id: ids.id(h.id), code: h.code ?? '', name: h.name, group: h.group ?? 'expense', note: h.note ?? '', archived: !!h.archived });
+  for (const h of db.accountHeads ?? []) put('AccountHead', { id: ids.id(h.id), code: h.code ?? '', name: h.name, group: h.group ?? 'expense', note: h.note ?? '', archived: !!h.archived, salesCost: !!h.salesCost && (h.group ?? 'expense') === 'expense' });
   for (const a of db.expenseAccounts ?? []) {
     put('ExpenseAccount', { id: ids.id(a.id), name: a.name, head: a.head, party: a.party ?? '', phone: a.phone ?? '', frequency: a.frequency, amount: a.amount ?? 0, start: a.start, end: nz(a.end), note: a.note ?? '', active: a.active !== false });
   }
@@ -228,7 +228,7 @@ export function fromDb(input: Db): { rows: ImportRows; counters: Record<string, 
       id, no: q.id, date: q.date, dealerId: ids.id(q.dealerId), soldById: ids.ref(q.soldBy), terms: q.terms ?? 'credit', discount: q.discount ?? 0, validUntil: nz(q.validUntil),
       note: q.note ?? '', status: q.status, sentOn: nz(q.sentOn), answeredOn: nz(q.answeredOn), answer: nz(q.answer), createdAt: at(q.ts),
     });
-    q.lines.forEach((l, i) => put('QuoteLine', { id: randomUUID(), quoteId: id, position: i, productId: ids.id(l.productId), qty: l.qty, price: l.price }));
+    q.lines.forEach((l, i) => put('QuoteLine', { id: randomUUID(), quoteId: id, position: i, productId: ids.id(l.productId), qty: l.qty, price: l.price, discount: l.discount ?? 0, free: l.free ?? null, returnId: l.free === 'replacement' ? ids.ref(l.returnId) : null }));
   }
   const userRef = (u: string | undefined) => (u && UUID.test(u) ? u : null);
   const quoteOf = new Map((db.quotes ?? []).filter((q) => q.invoiceId).map((q) => [q.invoiceId!, q.id]));
@@ -249,9 +249,12 @@ export function fromDb(input: Db): { rows: ImportRows; counters: Record<string, 
     (inv.officeCosts ?? []).forEach((c, i) => {
       const k = posted.findIndex((e) => e.amount === c.amount);
       const e = k >= 0 ? posted.splice(k, 1)[0] : undefined;
-      put('InvoiceOfficeCost', { id: randomUUID(), invoiceId: id, kind: c.kind, label: c.label ?? '', amount: c.amount, method: c.method, expenseId: e ? ids.id(e.id) : null, sort: i });
+      put('InvoiceOfficeCost', { id: randomUUID(), invoiceId: id, kind: c.kind, head: nz(c.head), label: c.label ?? '', amount: c.amount, method: c.method, expenseId: e ? ids.id(e.id) : null, sort: i });
     });
-    inv.lines.forEach((l, i) => put('InvoiceLine', { id: randomUUID(), invoiceId: id, position: i, productId: ids.id(l.productId), qty: l.qty, price: l.price, name: nz(l.name), unit: nz(l.unit), cost: l.cost ?? null }));
+    inv.lines.forEach((l, i) => put('InvoiceLine', {
+      id: randomUUID(), invoiceId: id, position: i, productId: ids.id(l.productId), qty: l.qty, price: l.price, discount: l.discount ?? 0, free: l.free ?? null,
+      returnId: l.free === 'replacement' ? ids.ref(l.returnId) : null, givenOn: nz(l.date), name: nz(l.name), unit: nz(l.unit), cost: l.cost ?? null,
+    }));
     for (const t of invTaxLines(inv)) put('InvoiceTax', { id: randomUUID(), invoiceId: id, rateId: ids.ref(t.rateId), name: t.name, kind: t.kind ?? 'vat', rate: t.rate, inclusive: !!t.inclusive, amount: t.amount });
   }
   for (const p of db.parcels ?? []) {

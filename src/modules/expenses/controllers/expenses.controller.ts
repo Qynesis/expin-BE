@@ -15,6 +15,7 @@ const HeadParam = z.string().trim().min(1).max(80);
  * GET  /api/v1/expenses/heads         heads to choose from
  * GET  /api/v1/expenses/overview      ?from&to   totals per head + due / paid ahead
  * GET  /api/v1/expenses/heads/:head   ?from&to   ONE CLICK: every record of one head
+ * GET  /api/v1/expenses/sales-costs   ?from&to   costs booked from final bills + free goods at cost (docs 14 §6); expenses or reports view
  */
 @Controller('expenses')
 export class ExpensesController {
@@ -42,6 +43,12 @@ export class ExpensesController {
   @Get('overview')
   overview(@Query({ schema: RangeQuery }) q: RangeQueryDto) {
     return this.expenses.overview(q);
+  }
+
+  @Access(['expenses', 'reports'], 'view')
+  @Get('sales-costs')
+  salesCosts(@Ctx() who: AuthUser, @Query({ schema: RangeQuery }) q: RangeQueryDto) {
+    return this.expenses.salesCosts(who, q);
   }
 
   @Access('expenses', 'view')

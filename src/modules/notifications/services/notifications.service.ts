@@ -6,6 +6,7 @@
  */
 import { Injectable } from '@nestjs/common';
 import { notifications, NOTICE_KINDS, type Notice } from '../../../shared/domain/calc/notifications.js';
+import { invSubtotal } from '../../../shared/domain/calc/dealers.js';
 import { PrismaService } from '../../../infra/prisma/prisma.service.js';
 import { roleOf, type AuthUser } from '../../auth/types/auth-context.js';
 import { BooksService } from '../../books/books.service.js';
@@ -23,7 +24,7 @@ export function billApprovalNotices(db: Db, who: AuthUser): Notice[] {
   const today = todayISO();
   const weekAgo = addDays(today, -7);
   const dealer = new Map(db.dealers.map((x) => [x.id, x.name]));
-  const total = (i: Db['invoices'][number]) => i.lines.reduce((a, l) => a + l.qty * l.price, 0) - (i.discount || 0);
+  const total = (i: Db['invoices'][number]) => invSubtotal(i) - (i.discount || 0);
   const out: Notice[] = [];
   for (const i of db.invoices) {
     const a = i.approval;

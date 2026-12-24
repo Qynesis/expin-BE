@@ -8,6 +8,7 @@ import type { Db, ISODate, Shipment } from '../types.js'
 import { memo, sum } from './common.js'
 import { customsCalc } from './customs.js'
 import { pendingDeliveries } from './delivery.js'
+import { invSubtotal } from './dealers.js'
 import { totalsBetween } from './sales.js'
 import { shipmentCalc, stepLabel } from './shipments.js'
 import { trips } from './transport.js'
@@ -103,7 +104,7 @@ export const orderBook = (db: Db): OrderBook =>
       return { orders: x.invoices, value: x.sales }
     }
     // bills whose goods have not all gone yet, from the delivery section
-    const toDeliver = pendingDeliveries(db).filter((x) => !x.inv.sample).map((x) => ({ id: x.inv.id, dealerId: x.inv.dealerId, date: x.inv.date, total: sum(x.inv.lines, (l) => l.qty * l.price) - (x.inv.discount || 0), units: x.d.remainingUnits, partial: x.d.status === 'partial' }))
+    const toDeliver = pendingDeliveries(db).filter((x) => !x.inv.sample).map((x) => ({ id: x.inv.id, dealerId: x.inv.dealerId, date: x.inv.date, total: invSubtotal(x.inv) - (x.inv.discount || 0), units: x.d.remainingUnits, partial: x.d.status === 'partial' }))
     return {
       today: day(t), yesterday: day(y), month: { orders: m.invoices, value: m.sales, profit: m.profit }, target: db.company.salesTarget || 0,
       toDeliver, onTheRoad: trips(db).filter((x) => x.status === 'on-the-way').length,

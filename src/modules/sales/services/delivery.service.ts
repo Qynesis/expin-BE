@@ -212,7 +212,10 @@ export class DeliveryService {
           .filter((l) => !seen.has(l.productId) && seen.add(l.productId))
           .map((l) => ({ productId: l.productId, name: l.name ?? l.product.name, unit: l.unit ?? l.product.unit, stock: l.product.stock, toGo: left.get(l.productId) ?? d(0) }))
           .filter((l) => l.toGo.greaterThan(0));
-        const delivered = inv.lines.some((l) => !(left.get(l.productId) ?? d(0)).equals(l.qty));
+        // per product: a product sold and also given free on the bill is one delivery row (docs 14 §5)
+        const billed = new Map<string, Dec>();
+        for (const l of inv.lines) billed.set(l.productId, (billed.get(l.productId) ?? d(0)).plus(l.qty));
+        const delivered = [...billed].some(([pid, q]) => !(left.get(pid) ?? d(0)).equals(q));
         return { id: inv.id, no: inv.no, date: inv.date, dealerId: inv.dealerId, dealer: inv.dealer, sample: inv.sample, status: delivered ? 'partial' : 'pending', lines };
       });
     return toPage(items, total, q);

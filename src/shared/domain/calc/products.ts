@@ -239,8 +239,8 @@ export interface StockSummary {
 
 export const stockSummary = (db: Db): StockSummary =>
   memo(db, 'stockSummary', () => {
-    const value = { all: 0, finished: 0, raw: 0, packaging: 0 }
-    const count = { all: 0, finished: 0, raw: 0, packaging: 0 }
+    const value = { all: 0, finished: 0, raw: 0, packaging: 0, gift: 0 }
+    const count = { all: 0, finished: 0, raw: 0, packaging: 0, gift: 0 }
     let low = 0
     for (const p of db.products) {
       const v = Math.max(p.stock, 0) * p.cost

@@ -5,6 +5,7 @@
  */
 import { applyBusinessTypes, TRANSPORT_HEAD } from './catalog.js'
 import { byId, mustFind } from './calc/common.js'
+import { officeCostHead, officeCostWhat } from './calc/expenses.js'
 import { customsStages, emptyCustoms } from './calc/customs.js'
 import { productInUse } from './calc/products.js'
 import { sampleParcels } from './sampleParcels.js'
@@ -23,7 +24,7 @@ import { countryByCode } from './countries.js'
 import { investorRows, profitPool, splitProfit } from './calc/investors.js'
 import type {
   Advance, BusinessTypeId, Category, Collection, Company, CustomsInfo, CustomsStage, Dealer, Db, Direction, Employee, Expense, Factory,
-  FactoryOrderType, FieldDef, ISODate, Invoice, OfficeCost, OfficeCostKind, Delivery, FactoryEstimate, MaterialGiven, MessageLog, MessagingSettings, SalesQuote, SalesReturn, MaterialSettlement, Parcel, Production, TransportLink, Trip, TripStatus, Vehicle, StockAdjustment, MonthKey, PayrollLine, Permissions, Product, Shipment, StepKey, Supplier, SupplierTerms,
+  FactoryOrderType, FieldDef, ISODate, Invoice, OfficeCost, Delivery, FactoryEstimate, MaterialGiven, MessageLog, MessagingSettings, SalesQuote, SalesReturn, MaterialSettlement, Parcel, Production, TransportLink, Trip, TripStatus, Vehicle, StockAdjustment, MonthKey, PayrollLine, Permissions, Product, Shipment, StepKey, Supplier, SupplierTerms,
   CustomValues, CostGroup, TradeInfo, JobEvent, LeaveRequest, WorkReport, WorkPlace, Role, WarehouseSite, WorkDay, FixedAsset, Investor, InvestorTxnKind, Attachment, ChangeArea, ChangeNote, Currency, ExpenseAccount, ExpenseEntry, TaxKind, TaxPayment, TaxRate, AccountHead, AttachTarget,
 } from './types.js'
 
@@ -53,13 +54,41 @@ export interface NewShipmentInput extends Omit<Shipment, 'id' | 'ts' | 'costs' |
 }
 export type InvoiceData = Omit<Invoice, 'id' | 'ts' | 'status'>
 
-const OFFICE_COST_HEAD: Record<OfficeCostKind, string> = {
-  transport: 'Delivery transport', cod: 'COD collection charge', loading: 'Loading and unloading', packing: 'Packing', other: 'Other sales cost',
+/**
+ * Line rules the server keeps too: a line discount is between 0 and the line's value; free lines
+ * (replacement, gift) carry no price; gift items go only on gift lines.
+ */
+function checkLines(d: Db, lines: Invoice['lines']) {
+  for (const l of lines) {
+    const p = mustFind(d.products, l.productId, 'Product')
+    if (l.free) {
+      if (l.price !== 0 || l.discount) throw new Error(`${p.name} is given free: its price and discount must be 0.`)
+      if (l.free === 'gift' && p.kind !== 'gift') throw new Error(`${p.name} is not a gift item.`)
+      if (l.free === 'replacement' && p.kind !== 'finished') throw new Error(`${p.name} cannot be given as a replacement.`)
+      if (l.returnId && !byId(d.returns || [], l.returnId)) throw new Error('The return this replacement is for no longer exists.')
+    } else {
+      if (p.kind === 'gift') throw new Error(`${p.name} is a gift item: add it as a gift, not a sale.`)
+      if ((l.discount || 0) < 0 || (l.discount || 0) > l.qty * l.price) throw new Error(`The discount on ${p.name} cannot be more than the line.`)
+    }
+  }
 }
-/** Office costs must be whole and positive. */
+/** Units of a product on final bills still to be delivered (not memoised: actions change the books). */
+function heldForDelivery(d: Db, productId: string): number {
+  let held = 0
+  for (const inv of d.invoices) {
+    if (inv.status !== 'final' || !inv.stockOnDelivery || inv.sample) continue
+    const billed = inv.lines.filter((l) => l.productId === productId).reduce((s, l) => s + l.qty, 0)
+    if (!billed) continue
+    const gone = (d.deliveries || []).filter((x) => x.invoiceId === inv.id).reduce((s, x) => s + x.lines.filter((l) => l.productId === productId).reduce((m, l) => m + l.qty, 0), 0)
+    held += Math.max(billed - gone, 0)
+  }
+  return held
+}
+/** Office costs must be whole and positive, and each needs a head. */
 function checkOfficeCosts(list: OfficeCost[] | undefined) {
   for (const c of list ?? []) {
     if (!(c.amount > 0)) throw new Error('Each company cost needs an amount above zero.')
+    if (c.kind === 'other' && !c.head?.trim() && !c.label?.trim()) throw new Error('Pick an expense head or write a name for each "Other" company cost.')
     if (!c.method?.trim()) throw new Error('Say how each company cost is paid (Cash, Bank, bKash, Courier deduction…).')
   }
 }
@@ -81,7 +110,7 @@ function finalizeInvoice(d: Db, inv: Invoice, o: { deliverNow?: boolean }) {
     l.cost = prod.cost
   }
   for (const c of inv.officeCosts ?? []) {
-    d.expenses.push({ id: uid(d, 'ex'), ts: tick(d), date: inv.date, head: OFFICE_COST_HEAD[c.kind] ?? 'Other sales cost', details: `Bill ${inv.id}${c.label ? ' · ' + c.label : ''}`, amount: c.amount, method: c.method, invoiceId: inv.id })
+    d.expenses.push({ id: uid(d, 'ex'), ts: tick(d), date: inv.date, head: officeCostHead(c), details: [`Bill ${inv.id}`, officeCostWhat(c)].filter(Boolean).join(' · '), amount: c.amount, method: c.method, invoiceId: inv.id })
   }
   if (o.deliverNow) deliver(d, { invoiceId: inv.id, date: inv.date, lines: inv.lines.map((l) => ({ productId: l.productId, qty: l.qty })), via: 'pickup', receivedBy: '', note: 'Handed over with the bill' })
   const q = byId(d.quotes || [], inv.quoteId)
@@ -188,6 +217,7 @@ export const actions = {
     mustFind(d.factories, p.id, 'Factory').archived = p.archived || undefined
   },
   newFactoryOrder(d: Db, p: NewFactoryOrderInput) {
+    if (p.expected && p.expected < p.placed) throw new Error('The expected delivery date cannot be before the order date. Pick a later date or leave it empty.')
     const id = 'FO-' + d.seq.fo++
     const order = {
       id, ts: tick(d), factoryId: p.factoryId, type: p.type, productId: p.productId, qty: p.qty, rate: p.rate,
@@ -624,10 +654,49 @@ export const actions = {
    * for approval (status pending); neither keeps it as a draft. A final bill is never changed here –
    * a saved record is corrected under Correct records.
    */
+  /**
+   * Replacements on an approved bill: the whole list of its replacement lines, added, changed or
+   * removed. They are free (the dealer's due does not change); new or larger ones need free stock and
+   * wait in Delivery; none can go below what was already delivered or closed of that product.
+   */
+  saveReplacements(d: Db, p: { invoiceId: string; date: ISODate; lines: { productId: string; qty: number; returnId?: string; date?: ISODate }[] }) {
+    const inv = mustFind(d.invoices, p.invoiceId, 'Invoice')
+    if (inv.status !== 'final') throw new Error('Add replacements while making the bill; this one is not approved yet.')
+    if (inv.sample) throw new Error('Sample bills cannot take replacements.')
+    const next: Invoice['lines'] = p.lines.filter((l) => l.qty > 0).map((l) => {
+      const prod = mustFind(d.products, l.productId, 'Product')
+      if (prod.kind !== 'finished') throw new Error(`${prod.name} cannot be given as a replacement.`)
+      if (l.returnId && !byId(d.returns || [], l.returnId)) throw new Error('The return this replacement is for no longer exists.')
+      const line: Invoice['lines'][number] = { productId: prod.id, qty: l.qty, price: 0, free: 'replacement', name: prod.name, unit: prod.unit, cost: prod.cost, date: l.date || p.date }
+      if (l.returnId) line.returnId = l.returnId
+      return line
+    })
+    const qtyBy = (lines: Invoice['lines'], f: (l: Invoice['lines'][number]) => boolean) => {
+      const m = new Map<string, number>()
+      for (const l of lines) if (f(l)) m.set(l.productId, (m.get(l.productId) || 0) + l.qty)
+      return m
+    }
+    const before = qtyBy(inv.lines, (l) => l.free === 'replacement')
+    const after = qtyBy(next, () => true)
+    const kept = qtyBy(inv.lines, (l) => l.free !== 'replacement')
+    const gone = new Map<string, number>()
+    for (const x of (d.deliveries || []).filter((x) => x.invoiceId === inv.id)) for (const l of x.lines) gone.set(l.productId, (gone.get(l.productId) || 0) + l.qty)
+    for (const id of new Set([...before.keys(), ...after.keys()])) {
+      const prod = mustFind(d.products, id, 'Product')
+      const total = (kept.get(id) || 0) + (after.get(id) || 0)
+      if (total < (gone.get(id) || 0) - 1e-9) throw new Error(`${fmt(gone.get(id) || 0)} ${prod.unit} of ${prod.name} already went out on this bill; the replacement cannot be less.`)
+      const more = (after.get(id) || 0) - (before.get(id) || 0)
+      const free = prod.stock - heldForDelivery(d, id)
+      if (more > 0 && more > free + 1e-9) throw new Error(`Only ${fmt(Math.max(free, 0))} ${prod.unit} of ${prod.name} is free in stock.`)
+    }
+    inv.lines = [...inv.lines.filter((l) => l.free !== 'replacement'), ...next]
+    inv.ts = tick(d)
+  },
   saveInvoice(d: Db, p: { id: string; data: InvoiceData; final: boolean; submit?: boolean; deliverNow?: boolean; quoteId?: string }) {
     let inv = byId(d.invoices, p.id)
     if (inv?.status === 'final') throw new Error('This bill is already approved. Correct it under Correct records, or record a return.')
     checkOfficeCosts(p.data.officeCosts)
+    checkLines(d, p.data.lines)
     if (!inv) {
       inv = { ...p.data, id: uid(d, 'DRAFT-'), status: 'draft', ts: 0 }
       d.invoices.push(inv)
@@ -1191,6 +1260,8 @@ export const actions = {
       if (cur.name !== name) {
         for (const e of d.expenses) if (e.head === cur.name) e.head = name
         for (const a of d.expenseAccounts || []) if (a.head === cur.name) a.head = name
+        // bills not yet final book their costs under the new name; final bills keep the head as booked
+        for (const i of d.invoices) if (i.status !== 'final') for (const c of i.officeCosts ?? []) if (c.head === cur.name) c.head = name
       }
       Object.assign(cur, { ...p, name })
     } else list.push({ ...p, name, id: uid(d, 'ah') })

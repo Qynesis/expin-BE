@@ -22,15 +22,15 @@ import { AuditService } from '../../../infra/audit/audit.service.js';
 import { bumpBooksVersion, lockProducts, nextNo } from '../../../infra/prisma/counters.js';
 import { PrismaService, type Tx } from '../../../infra/prisma/prisma.service.js';
 import type { AuthUser } from '../../auth/types/auth-context.js';
+import { officeCostHead, officeCostWhat } from '../../../shared/domain/calc/expenses.js';
+import { checkBillLines, returnIdsOf, type LineIn } from '../domain/bill-lines.js';
 import { billTotals } from '../domain/sales-calc.js';
-import type { ApproveDto, DeclineDto, InvoiceDto, InvoiceListQueryDto, QuoteDto, QuoteListQueryDto, QuoteStatusDto } from '../dto/sales.dto.js';
+import type { ApproveDto, DeclineDto, InvoiceDto, InvoiceListQueryDto, QuoteDto, QuoteListQueryDto, QuoteStatusDto, ReplacementsDto } from '../dto/sales.dto.js';
 import { DealersService } from './dealers.service.js';
 import { DeliveryService } from './delivery.service.js';
 
-/** Expense head of each office cost kind (same as the app's actions.ts OFFICE_COST_HEAD). */
-const OFFICE_COST_HEAD = {
-  transport: 'Delivery transport', cod: 'COD collection charge', loading: 'Loading and unloading', packing: 'Packing', other: 'Other sales cost',
-} as const;
+/** Quantities in messages: 3 decimals at most, no trailing zeros. */
+const fmtQty = (q: Prisma.Decimal | number) => d(q).toDecimalPlaces(3).toNumber();
 
 @Injectable()
 export class InvoicesService {
@@ -42,7 +42,9 @@ export class InvoicesService {
   ) {}
 
   private shapeLine(who: AuthUser, l: InvoiceLine & { product?: { name: string; unit: string } }) {
-    const out = { ...l, name: l.name ?? l.product?.name ?? null, unit: l.unit ?? l.product?.unit ?? null };
+    // givenOn is the API's `date` (a replacement added after approval: the day it was given)
+    const { givenOn, ...line } = l;
+    const out = { ...line, date: givenOn ? fromDbDate(givenOn) : null, name: l.name ?? l.product?.name ?? null, unit: l.unit ?? l.product?.unit ?? null };
     if (seesCost(who)) return out;
     const { cost: _c, ...rest } = out;
     return rest;
@@ -51,6 +53,26 @@ export class InvoicesService {
   /** The office copy of a bill (company costs, office note): people who see costs, and admins (they approve). */
   private seesOffice(who: AuthUser): boolean {
     return seesCost(who) || isAdminUser(who);
+  }
+
+  /**
+   * The line rules (docs 14 §4): products and the returns replacements point to are loaded once,
+   * then checkBillLines gives the app's own messages. Returns the rows to store.
+   */
+  private async checkedLines(tx: Tx, lines: readonly LineIn[]) {
+    const productIds = [...new Set(lines.map((l) => l.productId))];
+    const retIds = returnIdsOf(lines);
+    const [products, returns] = await Promise.all([
+      tx.product.findMany({ where: { id: { in: productIds } }, select: { id: true, name: true, kind: true } }),
+      retIds.length ? tx.salesReturn.findMany({ where: { id: { in: retIds } }, select: { id: true } }) : Promise.resolve([]),
+    ]);
+    if (products.length !== productIds.length) throw DomainError.badRequest('One of the items does not exist.');
+    checkBillLines(lines, new Map(products.map((p) => [p.id, p])), new Set(returns.map((r) => r.id)));
+    return lines.map((l, i) => ({
+      position: i, productId: l.productId, qty: round3(l.qty),
+      price: l.free ? d(0) : round2(l.price), discount: l.free ? d(0) : round2(l.discount ?? 0),
+      free: l.free ?? null, returnId: l.free === 'replacement' ? (l.returnId ?? null) : null,
+    }));
   }
 
   /** Server copies of tax rates the bill names by id; free-typed taxes are kept as given. */
@@ -161,11 +183,10 @@ export class InvoicesService {
       const dealer = await tx.dealer.findUnique({ where: { id: dto.dealerId }, select: { id: true, name: true, terms: true, sample: true } });
       if (!dealer) throw DomainError.badRequest('That dealer does not exist.');
       if (dto.soldById && !(await tx.employee.findUnique({ where: { id: dto.soldById }, select: { id: true } }))) throw DomainError.badRequest('That salesperson does not exist.');
-      const productIds = [...new Set(dto.lines.map((l) => l.productId))];
-      if ((await tx.product.count({ where: { id: { in: productIds } } })) !== productIds.length) throw DomainError.badRequest('One of the items does not exist.');
+      const lines = await this.checkedLines(tx, dto.lines);
 
       const taxes = await this.resolveTaxes(tx, dto.taxes);
-      const totals = billTotals(dto.lines, dto.discount, taxes);
+      const totals = billTotals(lines, dto.discount, taxes);
       if (totals.total.isNegative()) throw DomainError.badRequest('The discount is more than the bill.');
       if (d(dto.received).greaterThan(totals.total)) throw DomainError.badRequest('Cash received is more than the bill.');
       const terms = dto.terms ?? dealer.terms;
@@ -178,9 +199,8 @@ export class InvoicesService {
         quoteId = q.id;
       }
 
-      const lines = dto.lines.map((l, i) => ({ position: i, productId: l.productId, qty: round3(l.qty), price: round2(l.price) }));
       const taxRows = totals.taxes.map(({ amount, ...t }) => ({ ...t, kind: t.kind as TaxKind, rate: d(t.rate), amount }));
-      const costRows = dto.officeCosts.map((c, i) => ({ kind: c.kind, label: c.label, amount: round2(c.amount), method: c.method, sort: i }));
+      const costRows = dto.officeCosts.map((c, i) => ({ kind: c.kind, head: c.head ?? null, label: c.label, amount: round2(c.amount), method: c.method, sort: i }));
       const status = dto.submit && !dto.final ? ('pending' as const) : ('draft' as const);
       const data = {
         date, dealerId: dealer.id, soldById: dto.soldById ?? null, terms, discount: round2(dto.discount), received: round2(dto.received), method: dto.method,
@@ -231,6 +251,96 @@ export class InvoicesService {
       await bumpBooksVersion(tx);
       return this.brief(tx, id);
     });
+  }
+
+  /**
+   * Replacements on an approved bill (docs 14 §4a; the app's saveReplacements). `dto.lines` is the
+   * whole new list of the bill's replacement lines; sold and gift lines stay as they are. They are
+   * free, so the dealer's due, taxes and office costs never change. One transaction:
+   *   1. the bill is final and not a sample                                        → else 409
+   *   2. each line: a finished product, the return it points to exists            → else 400
+   *   3. per product: sold + replacement ≥ delivered + closed on this bill        → else 400
+   *   4. per product: the increase ≤ free stock (stock − held on all final bills) → else 400
+   *   5. the replacement lines are swapped, name/unit/cost frozen now; audited.
+   * New goods wait in Delivery (and show in the deliveries alerts) like any line.
+   */
+  async saveReplacements(who: AuthUser, id: string, dto: ReplacementsDto) {
+    requireLevel(who, ['sell', 'deliveries'], 'edit');
+    const date = pastDay(dto.date, 'The replacement date');
+    const wanted = dto.lines.filter((l) => l.qty > 0).map((l) => ({ ...l, qty: round3(l.qty), day: l.date ? pastDay(l.date, 'The replacement date') : date }));
+    await this.prisma.tx(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Invoice" WHERE id = ${id}::uuid FOR UPDATE`;
+      const inv = await tx.invoice.findUnique({ where: { id }, select: { id: true, no: true, status: true, sample: true, stockOnDelivery: true, lines: { orderBy: { position: 'asc' } } } });
+      if (!inv) throw DomainError.notFound('That bill');
+      if (inv.status !== 'final') throw DomainError.conflict('Add replacements while making the bill; this one is not approved yet.');
+      if (inv.sample) throw DomainError.conflict('Sample bills cannot take replacements.');
+      if (!inv.stockOnDelivery) throw DomainError.conflict(`Bill ${inv.no} is an old bill whose stock left when it was billed. Record the replacement on a new bill.`);
+
+      const old = inv.lines.filter((l) => l.free === 'replacement');
+      const kept = inv.lines.filter((l) => l.free !== 'replacement');
+      const ids = [...new Set([...old, ...wanted].map((l) => l.productId))];
+      if (!ids.length) return; // nothing before, nothing now
+      await lockProducts(tx, ids);
+
+      const retIds = returnIdsOf(wanted);
+      const [products, returns, gone, free] = await Promise.all([
+        tx.product.findMany({ where: { id: { in: ids } }, select: { id: true, name: true, unit: true, kind: true, cost: true } }),
+        retIds.length ? tx.salesReturn.findMany({ where: { id: { in: retIds } }, select: { id: true } }) : Promise.resolve([]),
+        // delivered and closed (cancelled) on this bill, per product
+        tx.$queryRaw<{ productId: string; qty: Prisma.Decimal }[]>`
+          SELECT dl."productId", SUM(dl.qty) AS qty FROM "Delivery" dv JOIN "DeliveryLine" dl ON dl."deliveryId" = dv.id
+          WHERE dv."invoiceId" = ${id}::uuid AND dl."productId" = ANY(${ids}::uuid[]) GROUP BY dl."productId"`,
+        // free stock: stock − held for delivery on every real final bill (this one included)
+        tx.$queryRaw<{ productId: string; available: Prisma.Decimal }[]>`
+          SELECT "productId", available FROM v_product_available WHERE "productId" = ANY(${ids}::uuid[])`,
+      ]);
+      const prod = new Map(products.map((p) => [p.id, p]));
+      const hasReturn = new Set(returns.map((r) => r.id));
+      for (const l of wanted) {
+        const p = prod.get(l.productId);
+        if (!p) throw DomainError.badRequest('One of the items does not exist.');
+        if (p.kind !== 'finished') throw DomainError.badRequest(`${p.name} cannot be given as a replacement.`);
+        if (l.returnId && !hasReturn.has(l.returnId)) throw DomainError.badRequest('The return this replacement is for no longer exists.');
+      }
+
+      const sumBy = (rows: readonly { productId: string; qty: Prisma.Decimal.Value }[]) => {
+        const m = new Map<string, Prisma.Decimal>();
+        for (const r of rows) m.set(r.productId, (m.get(r.productId) ?? d(0)).plus(r.qty));
+        return m;
+      };
+      const before = sumBy(old), after = sumBy(wanted), sold = sumBy(kept), out = sumBy(gone);
+      const avail = new Map(free.map((f) => [f.productId, d(f.available)]));
+      for (const pid of ids) {
+        const p = prod.get(pid)!;
+        const went = out.get(pid) ?? d(0);
+        if ((sold.get(pid) ?? d(0)).plus(after.get(pid) ?? 0).lessThan(went)) {
+          throw DomainError.badRequest(`${fmtQty(went)} ${p.unit} of ${p.name} already went out on this bill; the replacement cannot be less.`);
+        }
+        const more = (after.get(pid) ?? d(0)).minus(before.get(pid) ?? 0);
+        const room = avail.get(pid) ?? d(0);
+        if (more.greaterThan(0) && more.greaterThan(room)) {
+          throw DomainError.badRequest(`Only ${fmtQty(Prisma.Decimal.max(room, 0))} ${p.unit} of ${p.name} is free in stock.`);
+        }
+      }
+
+      const start = kept.reduce((m, l) => Math.max(m, l.position + 1), 0);
+      await tx.invoiceLine.deleteMany({ where: { invoiceId: id, free: 'replacement' } });
+      if (wanted.length) {
+        await tx.invoiceLine.createMany({
+          data: wanted.map((l, i) => {
+            const p = prod.get(l.productId)!;
+            return {
+              invoiceId: id, position: start + i, productId: p.id, qty: l.qty, price: d(0), discount: d(0), free: 'replacement' as const,
+              returnId: l.returnId ?? null, givenOn: l.day, name: p.name, unit: p.unit, cost: p.cost,
+            };
+          }),
+        });
+      }
+      const brief = (m: Map<string, Prisma.Decimal>) => Object.fromEntries([...m].map(([k, v]) => [k, v.toNumber()]));
+      await this.audit.inTx(tx, who, { action: 'invoice.replacements', target: `invoice:${id}`, detail: { no: inv.no, before: brief(before), after: brief(after) } });
+      await bumpBooksVersion(tx);
+    });
+    return this.get(who, id);
   }
 
   private async lockPending(tx: Tx, id: string, verb: 'approved' | 'declined') {
@@ -293,11 +403,16 @@ export class InvoicesService {
 
     if (inv.officeCosts.length) {
       const posted = inv.officeCosts.map((c) => ({ cost: c.id, expense: randomUUID(), row: c }));
+      // head: the name written on the bill, or the kind's built-in head (calc/expenses.ts officeCostHead).
+      // Free lines post no expense: their cost is already cost of the sale.
       await tx.expense.createMany({
-        data: posted.map(({ expense, row }) => ({
-          id: expense, date: inv.date, head: OFFICE_COST_HEAD[row.kind], details: `Bill ${no}${row.label ? ` · ${row.label}` : ''}`.slice(0, 500),
-          amount: row.amount, method: row.method, invoiceId: id,
-        })),
+        data: posted.map(({ expense, row }) => {
+          const c = { kind: row.kind, head: row.head ?? undefined, label: row.label, amount: row.amount.toNumber(), method: row.method };
+          return {
+            id: expense, date: inv.date, head: officeCostHead(c), details: [`Bill ${no}`, officeCostWhat(c)].filter(Boolean).join(' · ').slice(0, 500),
+            amount: row.amount, method: row.method, invoiceId: id,
+          };
+        }),
       });
       await tx.$executeRaw`
         UPDATE "InvoiceOfficeCost" c SET "expenseId" = v.e
@@ -393,7 +508,8 @@ export class InvoicesService {
     return this.prisma.tx(async (tx) => {
       const dealer = await tx.dealer.findUnique({ where: { id: dto.dealerId }, select: { id: true } });
       if (!dealer) throw DomainError.badRequest('That dealer does not exist.');
-      const lines = dto.lines.map((l, i) => ({ position: i, productId: l.productId, qty: round3(l.qty), price: round2(l.price) }));
+      const lines = await this.checkedLines(tx, dto.lines);
+      if (billTotals(lines, dto.discount, []).total.isNegative()) throw DomainError.badRequest('The discount is more than the estimate.');
       const data = { date, dealerId: dealer.id, soldById: dto.soldById ?? null, terms: dto.terms, discount: round2(dto.discount), validUntil: dto.validUntil ? toDbDate(dto.validUntil) : null, note: dto.note };
       let quote;
       if (id) {

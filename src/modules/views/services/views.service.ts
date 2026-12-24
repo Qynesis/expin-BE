@@ -13,7 +13,7 @@ import { DomainError } from '../../../common/errors/domain.error.js';
 import * as calc from '../../../shared/domain/calc/index.js';
 import { taxReport } from '../../../shared/domain/calc/tax.js';
 import { addMonths, thisMonth as currentMonth, todayISO } from '../../../shared/domain/format.js';
-import type { Db } from '../../../shared/domain/types.js';
+import type { Db, ProductKind } from '../../../shared/domain/types.js';
 import type { AuthUser } from '../../auth/types/auth-context.js';
 import { BooksService } from '../../books/books.service.js';
 import { present } from '../../books/present.js';
@@ -28,7 +28,8 @@ const MATERIALS: PageId[] = ['raw-materials', 'products', 'warehouse'];
 const ASSETS: PageId[] = ['fixed-assets', 'accounts'];
 const CAPITAL: PageId[] = ['investors'];
 const CUSTOMS: PageId[] = ['customs', 'imports'];
-const MATERIAL_KINDS = ['raw', 'packaging'] as const;
+/** The Raw materials screen: raw materials, packaging and gift items (docs 14 §7). */
+const MATERIAL_KINDS = ['raw', 'packaging', 'gift'] as const;
 const like = (q: string | undefined, ...xs: (string | undefined)[]) => !q || xs.some((x) => (x ?? '').toLowerCase().includes(q.toLowerCase()));
 
 @Injectable()
@@ -99,8 +100,8 @@ export class ViewsService {
   /** The Products / Raw materials screens: summary cards and, per item, how long stock lasts and what is on the way. */
   async productsOverview(who: AuthUser, q: ProductOverviewQueryDto) {
     const db = await this.db(who, PRODUCTS);
-    const kinds = q.kind === 'materials' ? ['raw', 'packaging'] : q.kind ? [q.kind] : ['finished', 'raw', 'packaging'];
-    const incoming = calc.incomingStock(db, kinds as ('finished' | 'raw' | 'packaging')[]);
+    const kinds = q.kind === 'materials' ? [...MATERIAL_KINDS] : q.kind ? [q.kind] : ['finished', ...MATERIAL_KINDS];
+    const incoming = calc.incomingStock(db, kinds as ProductKind[]);
     const rows = db.products
       .filter((p) => !p.archived && kinds.includes(p.kind))
       .map((p) => {

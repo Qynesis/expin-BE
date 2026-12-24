@@ -110,7 +110,7 @@ export const TOOLS: ToolDef[] = [
       }
       const lines = new Map<string, number>()
       for (const inv of db.invoices.filter((x) => x.status === 'final' && !x.sample && x.date >= from && x.date <= to)) {
-        for (const l of inv.lines) lines.set(l.productId, (lines.get(l.productId) || 0) + l.qty * l.price)
+        for (const l of inv.lines) lines.set(l.productId, (lines.get(l.productId) || 0) + l.qty * l.price - (l.discount || 0))
       }
       return {
         from, to, sales: r0(t.sales), profit: seesProfit ? r0(t.profit) : 'not available to this role', bills: t.invoices, units: t.units, collected: r0(t.collected),

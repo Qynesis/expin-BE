@@ -71,7 +71,10 @@ export class SettingsService {
     });
   }
 
-  /** Create, or rename: expenses and regular accounts keep their head by name, so they are renamed with it. */
+  /**
+   * Create, or rename: expenses and regular accounts keep their head by name, so they are renamed with
+   * it, and so are the company costs on bills that are not final yet.
+   */
   saveHead(who: AuthUser, dto: AccountHeadDto, id?: string) {
     requireLevel(who, ['expenses', 'accounts'], 'edit');
     return this.prisma.tx(async (tx) => {
@@ -85,6 +88,8 @@ export class SettingsService {
         if (cur.name !== dto.name) {
           await tx.expense.updateMany({ where: { head: cur.name }, data: { head: dto.name } });
           await tx.expenseAccount.updateMany({ where: { head: cur.name }, data: { head: dto.name } });
+          // bills not yet final book their costs under the new name; final bills keep the head as booked (docs 14 §7)
+          await tx.invoiceOfficeCost.updateMany({ where: { head: cur.name, invoice: { status: { not: 'final' } } }, data: { head: dto.name } });
         }
       } else {
         head = await tx.accountHead.create({ data: dto });

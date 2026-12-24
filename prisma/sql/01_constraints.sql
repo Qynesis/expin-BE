@@ -6,6 +6,11 @@
 -- ---------------------------------------------------------------- money and quantities
 ALTER TABLE "InvoiceLine"     ADD CONSTRAINT invoice_line_qty_pos   CHECK (qty > 0 AND price >= 0);
 ALTER TABLE "QuoteLine"       ADD CONSTRAINT quote_line_qty_pos     CHECK (qty > 0 AND price >= 0);
+-- docs 14: a line discount is between 0 and the line; free lines carry no price or discount
+ALTER TABLE "InvoiceLine"     ADD CONSTRAINT invoice_line_discount_ok CHECK (discount >= 0 AND discount <= qty * price AND (free IS NULL OR (price = 0 AND discount = 0)));
+ALTER TABLE "InvoiceLine"     ADD CONSTRAINT invoice_line_return_ok   CHECK ("returnId" IS NULL OR free = 'replacement');
+ALTER TABLE "QuoteLine"       ADD CONSTRAINT quote_line_discount_ok   CHECK (discount >= 0 AND discount <= qty * price AND (free IS NULL OR (price = 0 AND discount = 0)));
+ALTER TABLE "QuoteLine"       ADD CONSTRAINT quote_line_return_ok     CHECK ("returnId" IS NULL OR free = 'replacement');
 ALTER TABLE "DeliveryLine"    ADD CONSTRAINT delivery_line_qty_pos  CHECK (qty > 0);
 ALTER TABLE "ReturnLine"      ADD CONSTRAINT return_line_qty_pos    CHECK (qty > 0 AND price >= 0);
 ALTER TABLE "Invoice"         ADD CONSTRAINT invoice_money_ok       CHECK (discount >= 0 AND received >= 0);
