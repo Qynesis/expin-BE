@@ -74,9 +74,7 @@ export class BooksController {
 
   @Get('books')
   async snapshot(@Ctx() who: AuthUser, @Query({ schema: z.object({ v: z.string().max(80).optional() }) }) q: { v?: string }) {
-    const version = await this.books.version();
-    if (q.v && q.v === version) return { same: true, version };
-    return this.books.forUser(who);
+    return this.books.forUser(who, q.v);
   }
 
   @Get('books/version')

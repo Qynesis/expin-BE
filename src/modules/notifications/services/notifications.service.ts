@@ -58,8 +58,7 @@ export class NotificationsService {
   ) {}
 
   /** The alerts this person may see, newest situation first. */
-  private async mine(who: AuthUser): Promise<Notice[]> {
-    const db = await this.books.get();
+  private mine(who: AuthUser, db: Db): Notice[] {
     const role = roleOf(who);
     const shared = notifications(db).filter(
       (n) => (n.forEmployee ? n.forEmployee === who.employeeId : levelFor(role, who.employeeId, n.page as PageId) !== 'none'),
@@ -68,11 +67,8 @@ export class NotificationsService {
   }
 
   async list(who: AuthUser, q: NoticeQueryDto) {
-    const [all, read] = await Promise.all([
-      this.mine(who),
-      this.prisma.notificationRead.findMany({ where: { userId: who.userId }, select: { noticeId: true } }),
-    ]);
-    const seen = new Set(read.map((r) => r.noticeId));
+    const { db, seen } = await this.books.withReadMarks(who.userId);
+    const all = this.mine(who, db);
     const items = all
       .filter((n) => !q.kind || n.kind === q.kind)
       .map((n) => ({ ...n, read: seen.has(n.id) }))
@@ -82,7 +78,9 @@ export class NotificationsService {
 
   /** Just the badge number – cheap enough to poll. */
   async count(who: AuthUser) {
-    const { unread } = await this.list(who, {});
+    const { db, seen } = await this.books.withReadMarks(who.userId);
+    let unread = 0;
+    for (const notice of this.mine(who, db)) if (!seen.has(notice.id)) unread++;
     return { unread };
   }
 
@@ -92,7 +90,7 @@ export class NotificationsService {
   }
 
   async markAllRead(who: AuthUser) {
-    const all = await this.mine(who);
+    const all = this.mine(who, await this.books.get());
     if (all.length) await this.prisma.notificationRead.createMany({ data: all.map((n) => ({ userId: who.userId, noticeId: n.id })), skipDuplicates: true });
     // forget read marks of alerts long gone, so the table stays small
     await this.prisma.notificationRead.deleteMany({ where: { userId: who.userId, readAt: { lt: new Date(Date.now() - KEEP_READ_DAYS * 864e5) }, noticeId: { notIn: all.map((n) => n.id) } } });

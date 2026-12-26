@@ -72,7 +72,7 @@ export const InvoiceSchema = z.object({
   soldById: optUuid,
   terms: z.enum(['credit', 'cod']).optional(),
   discount: nonNegativeMoney.default(0),
-  /** Cash taken with the bill. */
+  /** Paid with the bill: the full total, an advance / part, or 0 (COD too – the rest is collected on delivery, docs 14 §7a). */
   received: nonNegativeMoney.default(0),
   method: z.string().trim().max(40).default('Cash'),
   lines: z.array(Line).min(1, 'Add at least one item').max(300),

@@ -19,6 +19,7 @@ import { DealersService } from '../services/dealers.service.js';
  * GET    /api/v1/receivables           who owes, biggest first (sample dealers left out)
  * GET    /api/v1/collections           ?dealerId&collectedById&from&to&page&size   (+ totalAmount)
  * POST   /api/v1/collections           { dealerId, invoiceId?, date, amount, method, collectedById?, attachments? } → + new due
+ *                                       deliveries/transport edit: only against a COD bill, at most its due (cash on delivery, docs 14 §7a)
  */
 @Controller()
 export class DealersController {

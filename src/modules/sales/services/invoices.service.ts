@@ -188,7 +188,9 @@ export class InvoicesService {
       const taxes = await this.resolveTaxes(tx, dto.taxes);
       const totals = billTotals(lines, dto.discount, taxes);
       if (totals.total.isNegative()) throw DomainError.badRequest('The discount is more than the bill.');
-      if (d(dto.received).greaterThan(totals.total)) throw DomainError.badRequest('Cash received is more than the bill.');
+      // docs 14 §7a: received is what was actually paid with the bill – full, an advance / part, or 0 –
+      // for COD and credit alike. COD no longer means received = total: the rest stays due on the bill.
+      if (d(dto.received).greaterThan(totals.total)) throw DomainError.badRequest('Received now cannot be more than the invoice total.', { field: 'received' });
       const terms = dto.terms ?? dealer.terms;
 
       let quoteId: string | null = null;
@@ -376,7 +378,8 @@ export class InvoicesService {
       include: { lines: true, officeCosts: { orderBy: { sort: 'asc' } }, dealer: { select: { id: true, name: true, terms: true, creditLimit: true, sample: true } }, quote: { select: { id: true, status: true } } },
     });
     if (inv.quote && inv.quote.status !== 'approved') throw DomainError.badRequest('Only an approved estimate can be billed.');
-    // a cash-on-delivery dealer gets no credit: the bill is paid in full (same check as the app)
+    // a cash-on-delivery dealer gets no credit: a bill on credit terms is paid in full (same check as the app).
+    // A COD bill takes any advance; the rest is collected on delivery (docs 14 §7a).
     if (!inv.dealer.sample && inv.terms === 'credit' && inv.dealer.terms === 'cod' && inv.total.minus(inv.received).greaterThan(0)) {
       throw DomainError.badRequest(`${inv.dealer.name} is cash on delivery only. Take the full amount or change the dealer's terms.`);
     }

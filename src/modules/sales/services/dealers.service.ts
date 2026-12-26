@@ -203,15 +203,32 @@ export class DealersService {
     return { ...toPage(rows, total, q), totalAmount: sum._sum.amount ?? d(0) };
   }
 
+  /**
+   * Take a payment. Cashbook or Sell edit: any payment. Deliveries or Transport edit: only the cash
+   * collected when a cash-on-delivery bill is handed over (docs 14 §7a: Deliver and Trip → Mark
+   * delivered) – against that COD bill, at most what is still due on it.
+   */
   collect(who: AuthUser, dto: CollectionDto) {
-    if (!hasLevel(who, ['cashbook', 'sell'], 'edit')) throw DomainError.forbidden('Your role cannot take payments.');
+    const cashier = hasLevel(who, ['cashbook', 'sell'], 'edit');
+    const onDelivery = !cashier && hasLevel(who, ['deliveries', 'transport'], 'edit');
+    if (!cashier && !onDelivery) throw DomainError.forbidden('Your role cannot take payments.');
+    if (onDelivery && !dto.invoiceId) throw DomainError.forbidden('Your role can only take the cash for a cash-on-delivery bill when it is delivered.');
     const date = pastDay(dto.date);
     return this.prisma.tx(async (tx) => {
       const dealer = await tx.dealer.findUnique({ where: { id: dto.dealerId }, select: { id: true } });
       if (!dealer) throw DomainError.badRequest('That dealer does not exist.');
       if (dto.invoiceId) {
-        const inv = await tx.invoice.findUnique({ where: { id: dto.invoiceId }, select: { dealerId: true, status: true } });
+        // locked, so two deliveries of one bill cannot both collect what is due
+        await tx.$queryRaw`SELECT id FROM "Invoice" WHERE id = ${dto.invoiceId}::uuid FOR UPDATE`;
+        const inv = await tx.invoice.findUnique({ where: { id: dto.invoiceId }, select: { dealerId: true, status: true, terms: true, no: true } });
         if (!inv || inv.dealerId !== dealer.id || inv.status !== 'final') throw DomainError.badRequest('That bill is not a final bill of this dealer.');
+        if (onDelivery) {
+          if (inv.terms !== 'cod') throw DomainError.forbidden('Your role can only take the cash for a cash-on-delivery bill when it is delivered.');
+          const due = (await this.ledger(tx, dealer.id)).debts.find((x) => x.id === dto.invoiceId)?.out ?? d(0);
+          if (round2(dto.amount).greaterThan(due)) {
+            throw DomainError.badRequest(`Collected now can be at most the ${Prisma.Decimal.max(due, 0).toNumber()} still due on ${inv.no}.`, { field: 'amount' });
+          }
+        }
       }
       if (dto.collectedById && !(await tx.employee.findUnique({ where: { id: dto.collectedById }, select: { id: true } }))) throw DomainError.badRequest('That person does not exist.');
       const c = await tx.collection.create({

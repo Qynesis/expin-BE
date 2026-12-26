@@ -7,6 +7,12 @@ import { maskForRole } from './books-mask.js';
 import { booksSql, type BookRows } from './books-sql.js';
 import { toDb } from './books-projection.js';
 
+type VersionRow = { v: number; u: Date };
+
+function versionKey(row?: VersionRow): string {
+  return row ? `${row.v}:${row.u.getTime()}` : '0';
+}
+
 interface Cached {
   key: string;
   db: Db;
@@ -34,12 +40,25 @@ export class BooksService {
 
   /** Changes whenever anything in the books changes. */
   async version(): Promise<string> {
-    const [row] = await this.prisma.$queryRaw<{ v: number; u: Date }[]>`SELECT "booksVersion" AS v, "updatedAt" AS u FROM "Company" WHERE id = 1`;
-    return row ? `${row.v}:${row.u.getTime()}` : '0';
+    const [row] = await this.prisma.$queryRaw<VersionRow[]>`SELECT "booksVersion" AS v, "updatedAt" AS u FROM "Company" WHERE id = 1`;
+    return versionKey(row);
+  }
+
+  /** Poll the bell with one connection and one statement, even before company setup. */
+  async withReadMarks(userId: string) {
+    const [row] = await this.prisma.$queryRaw<(VersionRow & { ids: string[] })[]>`
+      SELECT c."booksVersion" AS v, c."updatedAt" AS u,
+        ARRAY(SELECT "noticeId"::text FROM "NotificationRead" WHERE "userId" = ${userId}::uuid) AS ids
+      FROM (VALUES (1)) AS company(id) LEFT JOIN "Company" c ON c.id = company.id`;
+    const key = row.u == null ? '0' : versionKey(row);
+    return { db: await this.getByVersion(key), seen: new Set(row.ids) };
   }
 
   async get(): Promise<Db> {
-    const key = await this.version();
+    return this.getByVersion(await this.version());
+  }
+
+  private async getByVersion(key: string): Promise<Db> {
     if (this.cached?.key === key) return this.cached.db;
     if (this.loading?.key === key) return this.loading.promise;
     const promise = this.load(key).finally(() => {
@@ -53,9 +72,12 @@ export class BooksService {
    * The books one person may see (books-mask.ts), cached per books version and per what decides the
    * mask (the role's screens and "see" flags, the linked employee, and the user for non-admins).
    */
-  async forUser(who: AuthUser): Promise<{ version: string; db: Db }> {
-    const db = await this.get();
-    const version = this.cached?.key ?? (await this.version());
+  forUser(who: AuthUser): Promise<{ version: string; db: Db }>;
+  forUser(who: AuthUser, clientVersion: string | undefined): Promise<{ version: string; db: Db } | { version: string; same: boolean }>;
+  async forUser(who: AuthUser, clientVersion?: string) {
+    const version = await this.version();
+    if (clientVersion === version) return { same: true, version };
+    const db = await this.getByVersion(version);
     const key = [version, JSON.stringify(who.perms), JSON.stringify(who.see), who.roleKey, who.employeeId ?? '', isAdminUser(who) ? '' : who.userId].join('|');
     let hit = this.masked.get(key);
     if (!hit) {
