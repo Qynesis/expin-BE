@@ -1,6 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { seesCost } from '../../../common/access.js';
+import { FREE_LINE } from '../../../shared/domain/calc/expenses.js';
+import type { FreeLineKind } from '../../../shared/domain/types.js';
 import { fromDbDate, todayISO, toDbDate } from '../../../common/dates.js';
 import { DomainError } from '../../../common/errors/domain.error.js';
 import { d } from '../../../common/money.js';
@@ -144,9 +146,11 @@ export class ExpensesService {
   /**
    * Expenses → Sales costs (docs 14 §6; the app's salesCostRows): for a period, every company cost
    * booked from a final bill (source `expense`, already in the cashbook and P&L) and the goods given
-   * free on final real bills at their frozen cost (source `free`: replacements and gifts, already in
-   * cost of sales – shown apart, never added to expenses). A replacement added after approval counts
-   * on the day it was given. Without "see costs" the free rows are left out (they are cost figures).
+   * free on final real bills at their frozen cost (source `free`: replacements, gifts and free
+   * products as an offer, already in cost of sales – shown apart, never added to expenses). A
+   * replacement added after approval counts on the day it was given. `byProduct` tracks the free goods
+   * per product (calc/expenses.ts freeGoodsByProduct, §7b).
+   * Without "see costs" the free rows and every cost figure are left out; byProduct keeps its quantities.
    */
   async salesCosts(who: AuthUser, q: RangeQueryDto) {
     const from = q.from ?? monthStart();
@@ -159,17 +163,16 @@ export class ExpensesService {
         orderBy: [{ date: 'desc' }, { createdAt: 'desc' }],
         select: { id: true, date: true, head: true, details: true, amount: true, method: true, invoiceId: true, invoice: { select: { no: true, dealerId: true, dealer: { select: { name: true } } } } },
       }),
-      costs
-        ? this.prisma.$queryRaw<{ id: string; day: Date; invoiceId: string; no: string | null; dealerId: string; dealer: string; free: 'replacement' | 'gift'; qty: Prisma.Decimal; unit: string; name: string; cost: Prisma.Decimal }[]>`
-            SELECT l.id, COALESCE(l."givenOn", i.date) AS day, i.id AS "invoiceId", i.no, i."dealerId", dl.name AS dealer, l.free::text AS free,
+      this.prisma.$queryRaw<{ id: string; day: Date; invoiceId: string; no: string | null; dealerId: string; dealer: string; productId: string; free: FreeLineKind; qty: Prisma.Decimal; unit: string; name: string; cost: Prisma.Decimal }[]>`
+            SELECT l.id, COALESCE(l."givenOn", i.date) AS day, i.id AS "invoiceId", i.no, i."dealerId", dl.name AS dealer, l."productId", l.free::text AS free,
                    l.qty, COALESCE(l.unit, p.unit) AS unit, COALESCE(l.name, p.name) AS name, COALESCE(l.cost, p.cost, 0) AS cost
             FROM "InvoiceLine" l
             JOIN "Invoice" i ON i.id = l."invoiceId"
             JOIN "Product" p ON p.id = l."productId"
             JOIN "Dealer" dl ON dl.id = i."dealerId"
             WHERE l.free IS NOT NULL AND i.status = 'final' AND NOT i.sample
-              AND COALESCE(l."givenOn", i.date) BETWEEN ${range.gte} AND ${range.lte}`
-        : Promise.resolve([]),
+              AND COALESCE(l."givenOn", i.date) BETWEEN ${range.gte} AND ${range.lte}
+            ORDER BY day DESC, i.no, l.position`,
     ]);
 
     type Row = { id: string; date: string; invoiceId: string; invoiceNo: string | null; dealerId: string; dealer: string; head: string; details: string; amount: number; source: 'expense' | 'free'; method: string };
@@ -178,9 +181,9 @@ export class ExpensesService {
         id: e.id, date: fromDbDate(e.date), invoiceId: e.invoiceId!, invoiceNo: e.invoice?.no ?? null, dealerId: e.invoice?.dealerId ?? '', dealer: e.invoice?.dealer.name ?? '',
         head: e.head, details: e.details, amount: d(e.amount).toNumber(), source: 'expense' as const, method: e.method,
       })),
-      ...free.map((l) => ({
+      ...(costs ? free : []).map((l) => ({
         id: l.id, date: fromDbDate(l.day), invoiceId: l.invoiceId, invoiceNo: l.no, dealerId: l.dealerId, dealer: l.dealer,
-        head: l.free === 'gift' ? 'Dealer gift' : 'Product replacement',
+        head: FREE_LINE[l.free]?.head ?? FREE_LINE.replacement.head,
         details: `Bill ${l.no ?? ''} · ${d(l.qty).toDecimalPlaces(3).toNumber()} ${l.unit} ${l.name}`.replace(/\s+/g, ' ').trim(),
         amount: round2(d(l.qty).times(l.cost).toNumber()), source: 'free' as const, method: 'From stock',
       })),
@@ -196,9 +199,23 @@ export class ExpensesService {
     const sumOf = (src: Row['source']) => round2(rows.filter((r) => r.source === src).reduce((a, r) => a + r.amount, 0));
     const expense = sumOf('expense');
     const freeTotal = sumOf('free');
+    // free goods per product: how many went out as offers, replacements and gifts, at what cost, on how many bills
+    const goods = new Map<string, { productId: string; name: string; unit: string; bonus: Prisma.Decimal; replacement: Prisma.Decimal; gift: Prisma.Decimal; cost: Prisma.Decimal; bills: Set<string> }>();
+    for (const l of free) {
+      const g = goods.get(l.productId) ?? goods.set(l.productId, { productId: l.productId, name: l.name, unit: l.unit, bonus: d(0), replacement: d(0), gift: d(0), cost: d(0), bills: new Set() }).get(l.productId)!;
+      if (l.free in FREE_LINE) g[l.free] = g[l.free].plus(l.qty);
+      g.cost = g.cost.plus(d(l.qty).times(l.cost));
+      g.bills.add(l.invoiceId);
+    }
+    const qty3 = (x: Prisma.Decimal) => x.toDecimalPlaces(3).toNumber();
+    const byProduct = [...goods.values()]
+      .map((g) => ({ productId: g.productId, name: g.name, unit: g.unit, bonus: qty3(g.bonus), replacement: qty3(g.replacement), gift: qty3(g.gift), cost: round2(g.cost.toNumber()), bills: g.bills.size }))
+      .sort((x, y) => y.cost - x.cost || x.name.localeCompare(y.name))
+      .map(({ cost, ...g }) => (costs ? { ...g, cost } : g));
     return {
       from, to, rows,
       byHead: [...byHead.values()].map((g) => ({ ...g, amount: round2(g.amount) })).sort((x, y) => y.amount - x.amount),
+      byProduct,
       totals: { expense, ...(costs ? { free: freeTotal } : {}), all: round2(expense + freeTotal), bills: new Set(rows.map((r) => r.invoiceId)).size },
     };
   }

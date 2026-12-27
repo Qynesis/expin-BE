@@ -35,7 +35,8 @@ export type DealerListQueryDto = z.infer<typeof DealerListQuery>;
 // ------------------------------------------------------------------ bills
 /**
  * A bill or estimate line (docs 14). `discount` is money off the whole line; `free` gives the line
- * away (price and discount 0): a replacement for returned or damaged goods, or a gift item.
+ * away (price and discount 0): a replacement for returned or damaged goods, a gift item, or bonus
+ * units of a finished product as an offer (10 + 1, §7b).
  * The rules that need the product (gift item or not, the product's name in the message) are
  * checked by the service – checkBillLines in domain/bill-lines.ts.
  */
@@ -44,7 +45,7 @@ const Line = z.object({
   qty: positiveQty,
   price: nonNegativeMoney,
   discount: z.preprocess(blankToUndef, nonNegativeMoney.optional()),
-  free: z.preprocess(blankToUndef, z.enum(['replacement', 'gift'], { message: 'A free line is a replacement or a gift.' }).optional()),
+  free: z.preprocess(blankToUndef, z.enum(['replacement', 'gift', 'bonus'], { message: 'A free line is a replacement, a gift or a free product (bonus).' }).optional()),
   returnId: optUuid,
 });
 const Tax = z.object({

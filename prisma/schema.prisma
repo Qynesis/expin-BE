@@ -89,10 +89,12 @@ enum ProductKind {
   gift
 }
 
-/// A bill or estimate line given free (docs 14): null on a sold line.
+/// A bill or estimate line given free (docs 14): null on a sold line. Replacement, gift item, or bonus (offer).
 enum FreeLineKind {
   replacement
   gift
+  /// free units of a finished product as an offer, e.g. 10 + 1 (docs 14 §7b)
+  bonus
 }
 
 enum ProductSource {

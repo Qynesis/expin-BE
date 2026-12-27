@@ -59,6 +59,14 @@ describe('line rules (checkLines)', () => {
     fails([{ productId: SOAP, qty: 3, price: 33.33, discount: 100 }], 'The discount on Soap cannot be more than the line.');
   });
 
+  it('free products as an offer (bonus, §7b): finished goods only, no price', () => {
+    expect(() => check([{ productId: SOAP, qty: 10, price: 100 }, { productId: SOAP, qty: 1, price: 0, free: 'bonus' }])).not.toThrow();
+    fails([{ productId: BAG, qty: 1, price: 0, free: 'bonus' }], 'Bag cannot be given as a free product.');
+    fails([{ productId: RESIN, qty: 1, price: 0, free: 'bonus' }], 'Resin cannot be given as a free product.');
+    fails([{ productId: SOAP, qty: 1, price: 5, free: 'bonus' }], 'Soap is given free: its price and discount must be 0.');
+    fails([{ productId: SOAP, qty: 1, price: 0, free: 'bonus', returnId: RET }], 'Only a replacement can point to a return (Soap).');
+  });
+
   it('a sold line cannot point to a return', () => {
     fails([{ productId: SOAP, qty: 1, price: 10, returnId: RET }], 'Only a replacement can point to a return (Soap).');
   });
@@ -91,6 +99,7 @@ describe('request schemas', () => {
     expect(QuoteSchema.parse({ ...bill, lines: [{ productId: SOAP, qty: 1, price: 10, discount: 2 }] }).lines[0].discount).toBe(2);
     expect(InvoiceSchema.safeParse({ ...bill, lines: [{ productId: SOAP, qty: 1, price: 10, discount: -1 }] }).success).toBe(false);
     expect(InvoiceSchema.safeParse({ ...bill, lines: [{ productId: SOAP, qty: 1, price: 0, free: 'sample' }] }).success).toBe(false);
+    expect(QuoteSchema.parse({ ...bill, lines: [{ productId: SOAP, qty: 1, price: 0, free: 'bonus' }] }).lines[0].free).toBe('bonus');
     // the app sends blanks for "none"
     expect(InvoiceSchema.parse({ ...bill, lines: [{ productId: SOAP, qty: 1, price: 5, free: '', returnId: '' }] }).lines[0]).toMatchObject({ free: undefined, returnId: undefined });
   });

@@ -65,6 +65,7 @@ function checkLines(d: Db, lines: Invoice['lines']) {
       if (l.price !== 0 || l.discount) throw new Error(`${p.name} is given free: its price and discount must be 0.`)
       if (l.free === 'gift' && p.kind !== 'gift') throw new Error(`${p.name} is not a gift item.`)
       if (l.free === 'replacement' && p.kind !== 'finished') throw new Error(`${p.name} cannot be given as a replacement.`)
+      if (l.free === 'bonus' && p.kind !== 'finished') throw new Error(`${p.name} cannot be given as a free product.`)
       if (l.returnId && !byId(d.returns || [], l.returnId)) throw new Error('The return this replacement is for no longer exists.')
     } else {
       if (p.kind === 'gift') throw new Error(`${p.name} is a gift item: add it as a gift, not a sale.`)

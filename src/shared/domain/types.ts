@@ -563,10 +563,11 @@ export interface InvoiceLine {
   /** Money off this line alone (the whole line, not per unit). The bill's own `discount` comes on top. */
   discount?: number
   /**
-   * Goods given free on the bill (price 0): a replacement for returned or damaged goods, or a gift item.
+   * Goods given free on the bill (price 0): a replacement for returned or damaged goods, a gift item,
+   * or bonus units of a product as an offer (e.g. 10 bought, 1 free).
    * They leave stock through Delivery like any line; their cost counts as cost of the sale.
    */
-  free?: 'replacement' | 'gift'
+  free?: FreeLineKind
   /** replacement: the sales return it makes good, when there is one */
   returnId?: string
   /** replacement added after the bill was final: the day it was given (otherwise the bill's date) */
@@ -584,6 +585,8 @@ export interface InvoiceLine {
  *             Stock still moves only when the warehouse delivers.
  * Only final bills count anywhere (sales, dues, cash, tax, stock reservations).
  */
+/** replacement: for returned or damaged goods · gift: a gift item · bonus: free units of a product as an offer */
+export type FreeLineKind = 'replacement' | 'gift' | 'bonus'
 export type InvoiceStatus = 'draft' | 'pending' | 'declined' | 'final'
 /** Costs the company carries on a sale – on the office copy only, never on the customer's copy. */
 export type OfficeCostKind = 'transport' | 'cod' | 'loading' | 'packing' | 'other'

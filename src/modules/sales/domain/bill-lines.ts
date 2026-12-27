@@ -5,12 +5,13 @@
  *   sold line         not a gift item; 0 ≤ discount ≤ qty × price
  *   free: gift        a gift item; price 0, no discount
  *   free: replacement a finished product; price 0, no discount; returnId (if any) must exist
+ *   free: bonus       a finished product given as an offer (10 + 1); price 0, no discount
  *   returnId          only on a replacement
  */
 import { DomainError } from '../../../common/errors/domain.error.js';
 import { d } from '../../../common/money.js';
 
-export type FreeKind = 'replacement' | 'gift';
+export type FreeKind = 'replacement' | 'gift' | 'bonus';
 export interface LineIn { productId: string; qty: number; price: number; discount?: number; free?: FreeKind; returnId?: string }
 export interface LineProduct { id: string; name: string; kind: string }
 
@@ -23,6 +24,7 @@ export function checkBillLines(lines: readonly LineIn[], products: ReadonlyMap<s
       if (l.price !== 0 || discount) throw DomainError.badRequest(`${p.name} is given free: its price and discount must be 0.`);
       if (l.free === 'gift' && p.kind !== 'gift') throw DomainError.badRequest(`${p.name} is not a gift item.`);
       if (l.free === 'replacement' && p.kind !== 'finished') throw DomainError.badRequest(`${p.name} cannot be given as a replacement.`);
+      if (l.free === 'bonus' && p.kind !== 'finished') throw DomainError.badRequest(`${p.name} cannot be given as a free product.`);
       if (l.returnId && !returnIds.has(l.returnId)) throw DomainError.badRequest('The return this replacement is for no longer exists.');
     } else {
       if (p.kind === 'gift') throw DomainError.badRequest(`${p.name} is a gift item: add it as a gift, not a sale.`);

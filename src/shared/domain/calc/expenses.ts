@@ -8,7 +8,7 @@
  */
 import { EXPENSE_HEADS } from '../catalog.js'
 import { addDays, addMonths, fmonth, fdate, todayISO } from '../format.js'
-import type { Db, ExpenseAccount, ExpenseEntry, ExpenseFrequency, ISODate, OfficeCost, OfficeCostKind } from '../types.js'
+import type { Db, ExpenseAccount, ExpenseEntry, ExpenseFrequency, ISODate, OfficeCost, OfficeCostKind, FreeLineKind } from '../types.js'
 import { memo, sum } from './common.js'
 
 export const FREQUENCIES: Record<ExpenseFrequency, string> = {
@@ -129,6 +129,32 @@ export const salesCostHeads = (db: Db): { kind: OfficeCostKind; head?: string; n
 /** Every head a sale's costs have been booked under, built-in or picked: what Expenses → Sales costs groups by. */
 export const isSalesCostHead = (db: Db, head: string) => salesCostHeads(db).some((h) => h.name === head)
 
+/** How each kind of free line is named on bills, and the head it is reported under in Sales costs. */
+export const FREE_LINE: Record<FreeLineKind, { label: string; head: string }> = {
+  bonus: { label: 'Free product', head: 'Free products (offer)' },
+  replacement: { label: 'Replacement', head: 'Product replacement' },
+  gift: { label: 'Gift', head: 'Dealer gift' },
+}
+/** Free goods given on final bills, product by product, for tracking offers, replacements and gifts. */
+export const freeGoodsByProduct = (db: Db, from: ISODate, to: ISODate) =>
+  memo(db, `freeGoods:${from}:${to}`, () => {
+    const m = new Map<string, { productId: string; name: string; unit: string; bonus: number; replacement: number; gift: number; cost: number; bills: Set<string> }>()
+    for (const inv of db.invoices) {
+      if (inv.status !== 'final' || inv.sample) continue
+      for (const l of inv.lines) {
+        const day = l.date || inv.date
+        if (!l.free || day < from || day > to) continue
+        const p = db.products.find((x) => x.id === l.productId)
+        const x = m.get(l.productId) || { productId: l.productId, name: l.name || p?.name || 'Product', unit: l.unit || p?.unit || '', bonus: 0, replacement: 0, gift: 0, cost: 0, bills: new Set<string>() }
+        x[l.free] += l.qty
+        x.cost += l.qty * (l.cost ?? p?.cost ?? 0)
+        x.bills.add(inv.id)
+        m.set(l.productId, x)
+      }
+    }
+    return [...m.values()].map((x) => ({ ...x, cost: Math.round(x.cost * 100) / 100, bills: x.bills.size })).sort((a, b) => b.cost - a.cost)
+  })
+
 /** One line of the sales-cost report: a company cost booked from a bill, or goods given free on it (at cost). */
 export interface SalesCostRow {
   id: string
@@ -160,7 +186,7 @@ export const salesCostRows = (db: Db, from: ISODate, to: ISODate): SalesCostRow[
         if (!l.free || day < from || day > to) return
         const p = db.products.find((x) => x.id === l.productId)
         rows.push({
-          id: `${inv.id}:${i}`, date: day, invoiceId: inv.id, dealerId: inv.dealerId, head: l.free === 'gift' ? 'Dealer gift' : 'Product replacement',
+          id: `${inv.id}:${i}`, date: day, invoiceId: inv.id, dealerId: inv.dealerId, head: FREE_LINE[l.free].head,
           details: `Bill ${inv.id} · ${l.qty} ${l.unit || p?.unit || ''} ${l.name || p?.name || ''}`.replace(/\s+/g, ' ').trim(),
           amount: Math.round(l.qty * (l.cost ?? p?.cost ?? 0) * 100) / 100, source: 'free', method: 'From stock',
         })
