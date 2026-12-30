@@ -4,6 +4,7 @@
  * edits it in place; the store swaps the draft in afterwards. Payload types are checked at every call site.
  */
 import { applyBusinessTypes, TRANSPORT_HEAD } from './catalog.js'
+import { pendingSubInvoices } from './calc/delivery.js'
 import { byId, mustFind } from './calc/common.js'
 import { officeCostHead, officeCostWhat } from './calc/expenses.js'
 import { customsStages, emptyCustoms } from './calc/customs.js'
@@ -52,7 +53,7 @@ export interface NewShipmentInput extends Omit<Shipment, 'id' | 'ts' | 'costs' |
   startDate: ISODate
   expected: ISODate
 }
-export type InvoiceData = Omit<Invoice, 'id' | 'ts' | 'status'>
+export type InvoiceData = Omit<Invoice, 'id' | 'ts' | 'status' | 'warehouseId' | 'warehouseSentOn' | 'warehouseSentById' | 'warehouseSentByName'>
 
 /**
  * Line rules the server keeps too: a line discount is between 0 and the line's value; free lines
@@ -93,15 +94,39 @@ function checkOfficeCosts(list: OfficeCost[] | undefined) {
     if (!c.method?.trim()) throw new Error('Say how each company cost is paid (Cash, Bank, bKash, Courier deduction…).')
   }
 }
+export function nextInvoiceNumber(db: Db, editing?: string) {
+  const occupied = new Set(db.invoices.filter(i => i.id !== editing).map(i => i.status === 'final' ? i.id : i.invoiceNo))
+  let n = db.seq.inv
+  const prefix = db.company.invoicePrefix || ''
+  while (occupied.has(prefix + n)) n++
+  return { number: prefix + n, next: n + 1 }
+}
+
+export function invoiceNumberError(db: Db, number: string, editing?: string) {
+  if (!number) return ''
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$/.test(number) || /^[a-f0-9-]{36}$/i.test(number))
+    return 'Use up to 60 letters, digits, dots, dashes or underscores. Start with a letter or digit.'
+  return db.invoices.some(i => i.id !== editing && (i.id === number || i.invoiceNo === number))
+    ? 'This invoice number is already used. Choose another or use automatic numbering.' : ''
+}
+
 /**
  * Make a bill final: its number, frozen product wording and cost, the estimate marked billed, and
  * every office cost posted as an expense of that day (so it reaches the cashbook and profit and loss).
  * Stock does not move here: the warehouse delivers it (all or part) from Delivery.
  */
 function finalizeInvoice(d: Db, inv: Invoice, o: { deliverNow?: boolean }) {
+  if (inv.invoiceNo) {
+    inv.id = inv.invoiceNo
+    delete inv.invoiceNo
+  } else {
+    const auto = nextInvoiceNumber(d, inv.id)
+    inv.id = auto.number
+    d.seq.inv = auto.next
+  }
   inv.status = 'final'
-  inv.id = (d.company.invoicePrefix || '') + d.seq.inv++
   inv.stockOnDelivery = true
+  inv.warehouseId = o.deliverNow ? undefined : null
   inv.ts = tick(d)
   for (const l of inv.lines) {
     // freeze wording and cost so later edits to the product do not change old invoices or profit
@@ -366,6 +391,8 @@ export const actions = {
   },
   removeWarehouse(d: Db, id: string) {
     const w = mustFind(d.warehouses || [], id, 'Warehouse')
+    if (d.invoices.some((inv) => inv.warehouseId === id && [...stillToGo(d, inv.id).values()].some((qty) => qty > 0)))
+      throw new Error('This warehouse still has invoices to dispatch')
     if (!w.main && siteHolds(d, id)) throw new Error(`${w.name} still holds stock. Move it to another warehouse first.`)
     d.warehouses = (d.warehouses || []).filter((w) => w.id !== id)
     if (d.warehouses.length && !d.warehouses.some((w) => w.main)) d.warehouses[0].main = true
@@ -696,13 +723,16 @@ export const actions = {
   saveInvoice(d: Db, p: { id: string; data: InvoiceData; final: boolean; submit?: boolean; deliverNow?: boolean; quoteId?: string }) {
     let inv = byId(d.invoices, p.id)
     if (inv?.status === 'final') throw new Error('This bill is already approved. Correct it under Correct records, or record a return.')
+    const number = p.data.invoiceNo?.trim()
+    const problem = invoiceNumberError(d, number || '', p.id)
+    if (problem) throw new Error(problem)
     checkOfficeCosts(p.data.officeCosts)
     checkLines(d, p.data.lines)
     if (!inv) {
       inv = { ...p.data, id: uid(d, 'DRAFT-'), status: 'draft', ts: 0 }
       d.invoices.push(inv)
     }
-    Object.assign(inv, p.data, { ts: tick(d) })
+    Object.assign(inv, p.data, { invoiceNo: number || undefined, ts: tick(d) })
     if (!p.data.officeCosts?.length) delete inv.officeCosts
     if (p.quoteId) inv.quoteId = p.quoteId
     if (p.final) return finalizeInvoice(d, inv, { deliverNow: p.deliverNow })
@@ -736,6 +766,46 @@ export const actions = {
     d.invoices = d.invoices.filter((x) => x !== inv)
   },
   /** Goods handed over against an invoice, all or part. Stock leaves the warehouse here. */
+  sendInvoiceToWarehouse(d: Db, p: { warehouseSentById?: string; invoiceId: string; siteId: string; date: ISODate }) {
+    const inv = mustFind(d.invoices, p.invoiceId, 'Invoice')
+    if (inv.status !== 'final' || !inv.stockOnDelivery || inv.sample) throw new Error('Approve the invoice before sending it to a warehouse')
+    if (inv.warehouseId) throw new Error('This invoice has already been sent to a warehouse')
+    if (![...stillToGo(d, inv.id).values()].some((qty) => qty > 0)) throw new Error('Nothing left to dispatch')
+    inv.warehouseId = mustFind(d.warehouses || [], p.siteId, 'Warehouse').id
+    inv.warehouseSentOn = p.date
+    inv.warehouseSentById = p.warehouseSentById
+  },
+  planSubInvoice(d: Db, p: Pick<Delivery, 'invoiceId' | 'date' | 'lines'> & { createdBy?: string }) {
+    const inv = mustFind(d.invoices, p.invoiceId, 'Invoice')
+    if (inv.status !== 'final' || !inv.stockOnDelivery) throw new Error('Select a final warehouse invoice')
+    if (inv.warehouseId === null) throw new Error('Send the invoice to a warehouse first')
+    const left = stillToGo(d, inv.id)
+    for (const plan of pendingSubInvoices(d, inv.id)) {
+      for (const l of plan.lines) left.set(l.productId, (left.get(l.productId) || 0) - l.qty)
+    }
+    if (!p.lines.length) throw new Error('Choose products first')
+    for (const l of p.lines) {
+      if (!Number.isFinite(l.qty) || l.qty <= 0 || !left.has(l.productId) || l.qty > left.get(l.productId)! + 1e-9)
+        throw new Error('Choose positive quantities within the unassigned balance, once per product')
+      left.delete(l.productId)
+    }
+    ;(d.subInvoices ??= []).push({ ...p, status: 'pending', id: uid(d, 'SI-') })
+  },
+  reviewSubInvoice(d: Db, p: { decidedBy?: string; invoiceId: string; id: string; decision: 'approved' | 'declined'; reason?: string; date: ISODate }) {
+    const plan = mustFind(pendingSubInvoices(d, p.invoiceId), p.id, 'Sub-invoice')
+    if (plan.status !== 'pending') throw new Error('This sub-invoice is no longer awaiting review')
+    if (p.decision !== 'approved' && p.decision !== 'declined') throw new Error('Invalid decision')
+    const reason = p.reason?.trim() || ''
+    if (p.decision === 'declined' && (reason.length < 3 || reason.length > 500)) throw new Error('Give a reason between 3 and 500 characters')
+    plan.status = p.decision
+    plan.decisionNote = p.decision === 'declined' ? reason : ''
+    plan.decidedOn = p.date
+    plan.decidedBy = p.decidedBy
+  },
+  cancelSubInvoice(d: Db, p: { invoiceId: string; id: string }) {
+    const plan = mustFind(pendingSubInvoices(d, p.invoiceId), p.id, 'Pending sub-invoice')
+    d.subInvoices = d.subInvoices?.filter((x) => x !== plan)
+  },
   recordDelivery(d: Db, p: Omit<Delivery, 'id' | 'ts' | 'dealerId'>) {
     deliver(d, p)
   },
@@ -821,7 +891,14 @@ export const actions = {
     d.company.messaging = p
   },
   collect(d: Db, p: Omit<Collection, 'id' | 'ts'>) {
-    d.collections.push({ id: uid(d, 'col'), ts: tick(d), ...p })
+    const transactionRef = p.transactionRef?.trim()
+    if (transactionRef) {
+      if (transactionRef.length > 100) throw new Error('Use at most 100 characters for the transaction reference')
+      const duplicate = d.collections.some((c) => c.dealerId === p.dealerId && c.method === p.method &&
+        c.transactionRef?.trim().toLowerCase() === transactionRef.toLowerCase())
+      if (duplicate) throw new Error('That reference is already recorded for this dealer and payment method. Check the earlier payment.')
+    }
+    d.collections.push({ id: uid(d, 'col'), ts: tick(d), ...p, transactionRef: transactionRef || undefined })
   },
 
   saveVehicle(d: Db, p: Omit<Vehicle, 'id'> & { id?: string }) {
@@ -1458,18 +1535,39 @@ function stillToGo(d: Db, invoiceId: string): Map<string, number> {
 function deliver(d: Db, p: Omit<Delivery, 'id' | 'ts' | 'dealerId'>) {
   const inv = mustFind(d.invoices, p.invoiceId, 'Invoice')
   if (inv.status !== 'final' || !inv.stockOnDelivery) throw new Error('This bill does not wait for delivery')
-  const lines = p.lines.filter((l) => l.qty > 0)
+  if (inv.warehouseId === null) throw new Error('Send the invoice to a warehouse first')
+  if (p.siteId && p.siteId !== inv.warehouseId) throw new Error('This delivery belongs to another warehouse')
+  if (inv.warehouseId) mustFind(d.warehouses || [], inv.warehouseId, 'Warehouse')
+  const pending = pendingSubInvoices(d, inv.id)
+  if (p.subInvoiceId) {
+    const plan = mustFind(pending, p.subInvoiceId, 'Pending sub-invoice')
+    if (plan.status !== 'approved') throw new Error('The sub-invoice needs approval before dispatch')
+    if (p.cancelled || plan.lines.length !== p.lines.length ||
+      !plan.lines.every((l) => p.lines.some((x) => l.productId === x.productId && l.qty === x.qty)))
+      throw new Error('Dispatch exactly the saved sub-invoice quantities')
+  } else if (pending.length) throw new Error('Dispatch or cancel the pending sub-invoices first')
+  const quantities = new Map<string, number>()
+  for (const l of p.lines) {
+    if (!Number.isFinite(l.qty) || l.qty <= 0) throw new Error('Invalid delivery quantity')
+    quantities.set(l.productId, (quantities.get(l.productId) || 0) + l.qty)
+  }
+  const lines = Array.from(quantities, ([productId, qty]) => ({ productId, qty }))
   if (!lines.length) throw new Error('Nothing delivered')
   const left = stillToGo(d, inv.id)
+  if (inv.warehouseId && !p.cancelled && !p.subInvoiceId &&
+    [...left].some(([id, qty]) => qty - (quantities.get(id) || 0) > 1e-9))
+    throw new Error('Create a sub-invoice for approval before a partial dispatch')
   for (const l of lines) {
     const prod = mustFind(d.products, l.productId, 'Product')
     if (!left.has(l.productId)) throw new Error(`${prod.name} is not on bill ${inv.id}`)
     if (l.qty > (left.get(l.productId) || 0) + 1e-9) throw new Error(`Only ${left.get(l.productId)} ${prod.unit} of ${prod.name} is left on ${inv.id}`)
+    if (!p.cancelled && inv.warehouseId && l.qty > qtyAt(d, inv.warehouseId, l.productId) + 1e-9)
+      throw new Error(`Not enough ${prod.name} at the assigned warehouse`)
     if (!p.cancelled && !inv.sample && l.qty > prod.stock + 1e-9) throw new Error(`Only ${prod.stock} ${prod.unit} of ${prod.name} in the warehouse`)
   }
   // sample bills only show how delivery works; they never touch real stock
   if (!p.cancelled && !inv.sample) for (const l of lines) mustFind(d.products, l.productId, 'Product').stock -= l.qty
-  ;(d.deliveries ??= []).push({ ...p, lines, dealerId: inv.dealerId, id: uid(d, p.cancelled ? 'CL-' : 'DL-'), ts: tick(d), sample: inv.sample || undefined })
+  ;(d.deliveries ??= []).push({ ...p, lines, siteId: inv.warehouseId || undefined, dealerId: inv.dealerId, id: uid(d, p.cancelled ? 'CL-' : 'DL-'), ts: tick(d), sample: inv.sample || undefined })
 }
 
 /** Keep a dated "why" note for a change to VAT, tax, costing or currency. */

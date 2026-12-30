@@ -18,8 +18,7 @@ import { DealersService } from '../services/dealers.service.js';
  * DELETE /api/v1/dealers/:id           only without bills or payments
  * GET    /api/v1/receivables           who owes, biggest first (sample dealers left out)
  * GET    /api/v1/collections           ?dealerId&collectedById&from&to&page&size   (+ totalAmount)
- * POST   /api/v1/collections           { dealerId, invoiceId?, date, amount, method, collectedById?, attachments? } → + new due
- *                                       deliveries/transport edit: only against a COD bill, at most its due (cash on delivery, docs 14 §7a)
+ * POST   /api/v1/collections           { dealerId, invoiceId?, date, amount, method, collectedById?, transactionRef?, attachments? } → + new due
  */
 @Controller()
 export class DealersController {

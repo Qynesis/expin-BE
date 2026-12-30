@@ -1,3 +1,4 @@
+import { PurchasingModule } from '../purchasing/purchasing.module.js';
 import { Module } from '@nestjs/common';
 import { DealersController } from './controllers/dealers.controller.js';
 import { DeliveryController } from './controllers/delivery.controller.js';
@@ -8,6 +9,7 @@ import { InvoicesService } from './services/invoices.service.js';
 
 /** Selling: dealers and dues, estimates, bills, collections, delivery and returns. */
 @Module({
+  imports: [PurchasingModule],
   controllers: [DealersController, InvoicesController, DeliveryController],
   providers: [DealersService, InvoicesService, DeliveryService],
   exports: [DealersService, DeliveryService],

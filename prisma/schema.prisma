@@ -394,6 +394,7 @@ enum IntegrationKind {
 
 /// The company profile and settings. Exactly one row (id = 1, CHECK in prisma/sql/01).
 model Company {
+  subInvoices SubInvoice[]
   id                Int            @id @default(1)
   name              String
   tagline           String         @default("")
@@ -424,6 +425,7 @@ model Company {
 /// A person who signs in, by email or by phone, with the password the Superadmin or an admin set.
 /// Email and phone are each optional but at least one is required (CHECK in prisma/sql/01).
 model User {
+  subInvoices SubInvoice[]
   id                String             @id @default(uuid()) @db.Uuid
   name              String
   /// Stored lower-case.
@@ -440,7 +442,7 @@ model User {
   heldAt            DateTime?          @db.Timestamptz(3)
   /// Id of the user who placed the hold.
   heldBy            String?
-  /// Extra rights the Superadmin gives an admin: 'records.edit', 'records.delete' (common/access.ts).
+  /// Extra rights the Superadmin gives an admin: 'records.edit', 'records.delete', 'subInvoices.approve' (common/access.ts).
   /// The Superadmin has them all without a grant; nobody else can hold them.
   grants            String[]           @default([])
   failedLogins      Int                @default(0)
@@ -549,6 +551,7 @@ model Category {
 }
 
 model Product {
+  subInvoiceLines SubInvoiceLine[]
   id         String          @id @default(uuid()) @db.Uuid
   code       String          @default("")
   name       String
@@ -1188,8 +1191,17 @@ model QuoteLine {
 }
 
 model Invoice {
+  requiresWarehouse Boolean @default(false)
+  warehouseId String? @db.Uuid
+  warehouse WarehouseSite? @relation(fields: [warehouseId], references: [id], onDelete: Restrict)
+  warehouseSentOn DateTime? @db.Date
+  warehouseSentById String? @db.Uuid
+  @@index([warehouseId, status])
+  subInvoices SubInvoice[]
   id              String              @id @default(uuid()) @db.Uuid
-  /// Null while a draft; invoicePrefix + Counter('inv') when made final. Never reused.
+  /// Optional number reserved before approval.
+  requestedNo     String?             @db.VarChar(60)
+  /// Final number, either reserved above or allocated from the company counter.
   no              String?
   status          InvoiceStatus       @default(draft)
   date            DateTime            @db.Date
@@ -1286,6 +1298,10 @@ model InvoiceLine {
 
 /// Goods handed over against a bill (DL-…), or the rest of a bill closed without going (CL-…, cancelled = true).
 model Delivery {
+  siteId String? @db.Uuid
+  site WarehouseSite? @relation(fields:[siteId], references:[id], onDelete: Restrict)
+  subInvoiceId String? @unique
+  subInvoice SubInvoice? @relation(fields:[subInvoiceId],references:[id],onDelete:Restrict)
   id         String         @id @default(uuid()) @db.Uuid
   no         String
   date       DateTime       @db.Date
@@ -1369,6 +1385,7 @@ model ReturnLine {
 
 /// Money collected from a dealer. Pays the chosen bill first, then the oldest (see 04 §4.6).
 model Collection {
+  transactionRef String? @db.VarChar(100)
   id            String    @id @default(uuid()) @db.Uuid
   date          DateTime  @db.Date
   dealerId      String    @db.Uuid
@@ -2027,6 +2044,8 @@ model IdempotencyKey {
 
 /// A warehouse or godown. One is the main one (partial unique index in prisma/sql/01).
 model WarehouseSite {
+  invoices Invoice[]
+  deliveries Delivery[]
   id       String  @id @default(uuid()) @db.Uuid
   name     String
   address  String  @default("")
@@ -2291,4 +2310,39 @@ model NotificationRead {
   readAt   DateTime @default(now()) @db.Timestamptz(3)
 
   @@id([userId, noticeId])
+}
+
+enum SubInvoiceStatus {
+  pending
+  approved
+  declined
+}
+
+model SubInvoice {
+  id String @id
+  companyId Int @default(1)
+  company Company @relation(fields:[companyId],references:[id])
+  invoiceId String @db.Uuid
+  invoice Invoice @relation(fields:[invoiceId],references:[id])
+  date DateTime @db.Date
+  createdBy String?
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+  cancelledAt DateTime? @db.Timestamptz(3)
+  status SubInvoiceStatus @default(pending)
+  decidedById String? @db.Uuid
+  reviewer User? @relation(fields:[decidedById],references:[id],onDelete:SetNull)
+  decidedAt DateTime? @db.Timestamptz(3)
+  decisionNote String @default("")
+  lines SubInvoiceLine[]
+  delivery Delivery?
+  @@index([invoiceId,cancelledAt])
+}
+
+model SubInvoiceLine {
+  subInvoiceId String
+  subInvoice SubInvoice @relation(fields:[subInvoiceId],references:[id],onDelete:Cascade)
+  productId String @db.Uuid
+  product Product @relation(fields:[productId],references:[id])
+  qty Decimal @db.Decimal(14,3)
+  @@id([subInvoiceId,productId])
 }

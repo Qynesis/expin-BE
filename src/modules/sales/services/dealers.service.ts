@@ -4,9 +4,11 @@
  * The total due is one SQL sum (fast, for lists and the credit-limit check); the bill-by-bill
  * ledger with due dates and overdue days runs the same allocation as the app (domain/sales-calc.ts).
  */
+import { handoffScope, tracksHandoffsOnly } from '../domain/warehouse-scope.js';
+import { collectionReceipts } from '../../files/services/attachments.service.js';
 import { Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
-import { hasLevel, requireLevel } from '../../../common/access.js';
+import { requireLevel } from '../../../common/access.js';
 import { fromDbDate, todayISO } from '../../../common/dates.js';
 import { DomainError } from '../../../common/errors/domain.error.js';
 import { dayRange, pastDay } from '../../../common/ledger.js';
@@ -111,7 +113,10 @@ export class DealersService {
   // ================================================================ dealers
   async list(who: AuthUser, q: DealerListQueryDto) {
     requireLevel(who, ['dealers', 'sell', 'deliveries', 'cashbook'], 'view');
+    const restricted = tracksHandoffsOnly(who);
+    if (restricted && (q.withDue || q.owing)) throw DomainError.forbidden('Dealer balances require access to sales or accounts.');
     const where: Prisma.DealerWhereInput = {
+      ...(restricted ? { invoices: { some: await handoffScope(this.prisma, who) } } : {}),
       ...(q.area ? { area: { equals: q.area, mode: 'insensitive' } } : {}),
       ...(q.salesId ? { salesId: q.salesId } : {}),
       ...(q.q ? { OR: [{ name: { contains: q.q, mode: 'insensitive' } }, { owner: { contains: q.q, mode: 'insensitive' } }, { phone: { contains: q.q } }, { area: { contains: q.q, mode: 'insensitive' } }] } : {}),
@@ -131,6 +136,14 @@ export class DealersService {
 
   async get(who: AuthUser, id: string) {
     requireLevel(who, ['dealers', 'sell', 'deliveries', 'cashbook'], 'view');
+    if (tracksHandoffsOnly(who)) {
+      const contact = await this.prisma.dealer.findFirst({
+        where: { id, invoices: { some: await handoffScope(this.prisma, who) } },
+        select: { id: true, name: true, phone: true, owner: true, address: true, area: true },
+      });
+      if (!contact) throw DomainError.notFound('That dealer');
+      return contact;
+    }
     const dealer = await this.prisma.dealer.findUnique({ where: { id }, omit: { legacyId: true }, include: { salesPerson: { select: { id: true, name: true } } } });
     if (!dealer) throw DomainError.notFound('That dealer');
     return { ...dealer, ledger: await this.ledger(this.prisma, id) };
@@ -203,36 +216,34 @@ export class DealersService {
     return { ...toPage(rows, total, q), totalAmount: sum._sum.amount ?? d(0) };
   }
 
-  /**
-   * Take a payment. Cashbook or Sell edit: any payment. Deliveries or Transport edit: only the cash
-   * collected when a cash-on-delivery bill is handed over (docs 14 §7a: Deliver and Trip → Mark
-   * delivered) – against that COD bill, at most what is still due on it.
-   */
   collect(who: AuthUser, dto: CollectionDto) {
-    const cashier = hasLevel(who, ['cashbook', 'sell'], 'edit');
-    const onDelivery = !cashier && hasLevel(who, ['deliveries', 'transport'], 'edit');
-    if (!cashier && !onDelivery) throw DomainError.forbidden('Your role cannot take payments.');
-    if (onDelivery && !dto.invoiceId) throw DomainError.forbidden('Your role can only take the cash for a cash-on-delivery bill when it is delivered.');
+    requireLevel(who, ['cashbook', 'sell'], 'edit');
     const date = pastDay(dto.date);
     return this.prisma.tx(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM "Dealer" WHERE id = ${dto.dealerId}::uuid FOR UPDATE`;
       const dealer = await tx.dealer.findUnique({ where: { id: dto.dealerId }, select: { id: true } });
       if (!dealer) throw DomainError.badRequest('That dealer does not exist.');
+      const transactionRef = dto.transactionRef?.trim() || null;
+      if (transactionRef) {
+        const [duplicate] = await tx.$queryRaw<{ id: string }[]>`
+          SELECT id FROM "Collection" WHERE "dealerId" = ${dealer.id}::uuid AND method = ${dto.method}
+          AND lower("transactionRef") = lower(${transactionRef}) LIMIT 1`;
+        if (duplicate) throw DomainError.conflict('This dealer already has a payment with that method and reference.', { field: 'transactionRef' });
+      }
       if (dto.invoiceId) {
         // locked, so two deliveries of one bill cannot both collect what is due
         await tx.$queryRaw`SELECT id FROM "Invoice" WHERE id = ${dto.invoiceId}::uuid FOR UPDATE`;
-        const inv = await tx.invoice.findUnique({ where: { id: dto.invoiceId }, select: { dealerId: true, status: true, terms: true, no: true } });
+        const inv = await tx.invoice.findUnique({ where: { id: dto.invoiceId }, select: { dealerId: true, status: true, no: true } });
         if (!inv || inv.dealerId !== dealer.id || inv.status !== 'final') throw DomainError.badRequest('That bill is not a final bill of this dealer.');
-        if (onDelivery) {
-          if (inv.terms !== 'cod') throw DomainError.forbidden('Your role can only take the cash for a cash-on-delivery bill when it is delivered.');
-          const due = (await this.ledger(tx, dealer.id)).debts.find((x) => x.id === dto.invoiceId)?.out ?? d(0);
-          if (round2(dto.amount).greaterThan(due)) {
-            throw DomainError.badRequest(`Collected now can be at most the ${Prisma.Decimal.max(due, 0).toNumber()} still due on ${inv.no}.`, { field: 'amount' });
-          }
+        const due = (await this.ledger(tx, dealer.id)).debts.find((x) => x.id === dto.invoiceId)?.out ?? d(0);
+        if (round2(dto.amount).greaterThan(due)) {
+          throw DomainError.badRequest(`Collected now can be at most the ${Prisma.Decimal.max(due, 0).toNumber()} still due on ${inv.no}.`, { field: 'amount' });
         }
       }
       if (dto.collectedById && !(await tx.employee.findUnique({ where: { id: dto.collectedById }, select: { id: true } }))) throw DomainError.badRequest('That person does not exist.');
+      const receipts = dto.attachments && await collectionReceipts(tx, who, dto.attachments.map(f => f.id));
       const c = await tx.collection.create({
-        data: { dealerId: dealer.id, invoiceId: dto.invoiceId ?? null, date, amount: round2(dto.amount), method: dto.method, collectedById: dto.collectedById ?? null, attachments: (dto.attachments ?? undefined) as Prisma.InputJsonValue | undefined },
+        data: { dealerId: dealer.id, invoiceId: dto.invoiceId ?? null, date, amount: round2(dto.amount), method: dto.method, collectedById: dto.collectedById ?? null, transactionRef, attachments: receipts },
       });
       await bumpBooksVersion(tx);
       await this.audit.inTx(tx, who, { action: 'dealer.collected', target: `collection:${c.id}`, detail: { dealerId: dealer.id, amount: c.amount.toString() } });

@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { attachments, boolQuery, dateRange, pageFields, payMethod } from '../../../common/ledger.js';
+import { FileIdSchema } from '../../files/dto/files.dto.js';
+import { boolQuery, dateRange, pageFields, payMethod } from '../../../common/ledger.js';
 import { isoDate, name, nonNegativeMoney, positiveMoney, positiveQty, qty, uuid } from '../../../common/validation.js';
 
 const blankToUndef = (v: unknown) => (v === '' || v === null ? undefined : v);
@@ -68,6 +69,9 @@ const OfficeCost = z.object({
 }).refine((c) => c.kind !== 'other' || !!c.head || !!c.label, { message: 'Pick an expense head or write a name for each "Other" company cost.', path: ['head'] });
 
 export const InvoiceSchema = z.object({
+  invoiceNo: z.string().trim().max(60).refine(value => !value || /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(value),
+    'Start with a letter or digit and use only letters, digits, dots, underscores or dashes.')
+    .refine(value => !/^[a-f0-9-]{36}$/i.test(value), 'Choose an invoice number distinct from a database ID.').nullish(),
   dealerId: uuid,
   date: isoDate,
   soldById: optUuid,
@@ -155,7 +159,8 @@ export const CollectionSchema = z.object({
   amount: positiveMoney,
   method: payMethod,
   collectedById: optUuid,
-  attachments,
+  transactionRef: z.string().trim().max(100).transform(v => v || undefined).optional(),
+  attachments: z.array(z.object({ id: FileIdSchema, name: z.string().max(255), type: z.string().max(100), size: z.number().int().positive() })).max(10).optional(),
 });
 export type CollectionDto = z.infer<typeof CollectionSchema>;
 
@@ -163,11 +168,27 @@ export const CollectionListQuery = z.object({ ...pageFields, ...dateRange, deale
 export type CollectionListQueryDto = z.infer<typeof CollectionListQuery>;
 
 // ------------------------------------------------------------------ delivery and returns
-const QtyLine = z.object({ productId: uuid, qty: z.number().finite().min(0) });
+const QtyLine = z.object({ productId: uuid, qty: positiveQty });
+
+export const HandoffSchema = z.object({ siteId: uuid, date: isoDate });
+export type HandoffDto = z.infer<typeof HandoffSchema>;
+export const SubNumber = z.string().regex(/^SI-[1-9][0-9]{0,9}$/);
+export const PlanSchema = z.object({
+  date: isoDate,
+  lines: z.array(QtyLine).min(1).max(300),
+});
+export const ReviewSchema = z.discriminatedUnion('decision', [
+  z.object({ decision: z.literal('approved'), reason: z.string().trim().max(500).optional() }),
+  z.object({ decision: z.literal('declined'), reason: z.string().trim().min(3, 'Explain why this shipment was declined.').max(500) }),
+]);
+export type PlanDto = z.infer<typeof PlanSchema>;
+export type ReviewDto = z.infer<typeof ReviewSchema>;
 
 export const DeliverySchema = z.object({
   invoiceId: uuid,
   date: isoDate,
+  siteId: optUuid,
+  subInvoiceId: SubNumber.optional(),
   lines: z.array(QtyLine).min(1).max(300),
   via: z.enum(['own', 'courier', 'pickup', 'hired']).default('own'),
   tripId: optUuid,

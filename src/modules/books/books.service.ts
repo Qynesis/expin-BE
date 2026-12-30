@@ -1,6 +1,8 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { PrismaService } from '../../infra/prisma/prisma.service.js';
 import type { Db } from '../../shared/domain/types.js';
+import { todayISO } from '../../common/dates.js';
+import { tracksHandoffsOnly } from '../sales/domain/warehouse-scope.js';
 import { isAdminUser } from '../../common/access.js';
 import type { AuthUser } from '../auth/types/auth-context.js';
 import { maskForRole } from './books-mask.js';
@@ -44,6 +46,15 @@ export class BooksService {
     return versionKey(row);
   }
 
+  // A scheduled staff transfer can change visibility without a database write.
+  private visibleVersion(key: string, who: AuthUser) {
+    return who.employeeId && tracksHandoffsOnly(who) ? key + ':' + todayISO() : key;
+  }
+
+  async versionFor(who: AuthUser) {
+    return this.visibleVersion(await this.version(), who);
+  }
+
   /** Poll the bell with one connection and one statement, even before company setup. */
   async withReadMarks(userId: string) {
     const [row] = await this.prisma.$queryRaw<(VersionRow & { ids: string[] })[]>`
@@ -75,9 +86,10 @@ export class BooksService {
   forUser(who: AuthUser): Promise<{ version: string; db: Db }>;
   forUser(who: AuthUser, clientVersion: string | undefined): Promise<{ version: string; db: Db } | { version: string; same: boolean }>;
   async forUser(who: AuthUser, clientVersion?: string) {
-    const version = await this.version();
+    const base = await this.version();
+    const version = this.visibleVersion(base, who);
     if (clientVersion === version) return { same: true, version };
-    const db = await this.getByVersion(version);
+    const db = await this.getByVersion(base);
     const key = [version, JSON.stringify(who.perms), JSON.stringify(who.see), who.roleKey, who.employeeId ?? '', isAdminUser(who) ? '' : who.userId].join('|');
     let hit = this.masked.get(key);
     if (!hit) {

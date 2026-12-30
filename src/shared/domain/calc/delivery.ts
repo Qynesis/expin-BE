@@ -7,6 +7,11 @@ import { addDays, daysBetween, todayISO } from '../format.js'
 import type { Db, Invoice, ISODate, Product } from '../types.js'
 import { byId, memo, sum } from './common.js'
 
+export function pendingSubInvoices(db: Db, invoiceId: string) {
+  return (db.subInvoices || []).filter((s) => s.invoiceId === invoiceId &&
+    !db.deliveries?.some((x) => x.invoiceId === invoiceId && x.subInvoiceId === s.id && !x.cancelled))
+}
+
 export const tracksDelivery = (inv: Pick<Invoice, 'status' | 'stockOnDelivery'>): boolean => inv.status === 'final' && !!inv.stockOnDelivery
 
 export interface DeliveryLine {
@@ -71,8 +76,8 @@ export const invoiceDelivery = (db: Db, inv: Invoice): InvoiceDelivery =>
   })
 
 /** Final invoices with goods still to hand over, oldest first. */
-export const pendingDeliveries = (db: Db): { inv: Invoice; d: InvoiceDelivery }[] =>
-  memo(db, 'pendingDeliveries', () =>
+const outstandingInvoices = (db: Db): { inv: Invoice; d: InvoiceDelivery }[] =>
+  memo(db, 'outstandingInvoices', () =>
     db.invoices
       .filter(tracksDelivery)
       .map((inv) => ({ inv, d: invoiceDelivery(db, inv) }))
@@ -80,10 +85,16 @@ export const pendingDeliveries = (db: Db): { inv: Invoice; d: InvoiceDelivery }[
       .sort((a, b) => (a.inv.date < b.inv.date ? -1 : 1)),
   )
 
+export const pendingDeliveries = (db: Db) =>
+  memo(db, 'pendingDeliveries', () => outstandingInvoices(db).filter(({ inv }) => inv.warehouseId !== null))
+
+export const awaitingWarehouse = (db: Db) =>
+  memo(db, 'awaitingWarehouse', () => outstandingInvoices(db).filter(({ inv }) => inv.warehouseId === null))
+
 /** Billed but not yet handed over: in the warehouse, but already promised. */
 export const reservedQty = (db: Db, productId: string): number =>
   // sample bills hold nothing: the stock is real, they are not
-  memo(db, 'reserved:' + productId, () => sum(pendingDeliveries(db).filter((x) => !x.inv.sample), (x) => sum(x.d.lines.filter((l) => l.productId === productId), (l) => l.remaining)))
+  memo(db, 'reserved:' + productId, () => sum(outstandingInvoices(db).filter((x) => !x.inv.sample), (x) => sum(x.d.lines.filter((l) => l.productId === productId), (l) => l.remaining)))
 
 /** What can still be sold: stock less what invoices are waiting for. */
 export const availableQty = (db: Db, p: Product): number => p.stock - reservedQty(db, p.id)

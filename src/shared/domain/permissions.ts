@@ -132,3 +132,8 @@ export function receiptRefusal(cur: Pick<Db, 'users' | 'roles' | 'purchases' | '
   for (const o of next.factoryOrders) for (const r of o.receipts) if (!seen.has(r.id)) return `Only an admin or the warehouse can receive factory goods (${o.id}).`
   return null
 }
+
+/** Server session flags, independent of broad screen access or record correction rights. */
+export function canReviewSubInvoices(user?: { isSuperadmin: boolean; isAdmin: boolean; grants?: readonly string[] } | null): boolean {
+  return !!user && (user.isSuperadmin || (user.isAdmin && !!user.grants?.includes('subInvoices.approve')))
+}

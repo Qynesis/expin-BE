@@ -84,6 +84,7 @@ export function toDb(t: BookRows): Db {
   const iTaxes = groupBy(t.InvoiceTax, 'invoiceId');
   const iCosts = groupBy(t.InvoiceOfficeCost, 'invoiceId');
   const userName = new Map(t.User.map((u) => [u.id as string, u.name as string]));
+  const subLines = groupBy(t.SubInvoiceLine ?? [], 'subInvoiceId');
   const dLines = groupBy(t.DeliveryLine, 'deliveryId');
   const rLines = groupBy(t.ReturnLine, 'returnId');
   const papers = groupBy(t.VehiclePaper, 'vehicleId');
@@ -174,9 +175,10 @@ export function toDb(t: BookRows): Db {
 
   const invoices: Invoice[] = t.Invoice.map((r) =>
     clean({
-      id: id(r.id), uuid: r.id, date: day(r.date), ts: ts(r), status: r.status, dealerId: r.dealerId, soldBy: r.soldById ?? '', terms: r.terms,
+      id: id(r.id), uuid: r.id, date: day(r.date), ts: ts(r), status: r.status, invoiceNo: o(r.requestedNo), dealerId: r.dealerId, soldBy: r.soldById ?? '', terms: r.terms,
       lines: lines(iLines.get(r.id)), discount: num(r.discount), received: num(r.received), method: r.method,
-      stockOnDelivery: r.stockOnDelivery, quoteId: oid(r.quoteId), sample: r.sample || undefined,
+      warehouseId: r.requiresWarehouse ? r.warehouseId : undefined, warehouseSentOn: oday(r.warehouseSentOn),
+      warehouseSentById: o(r.warehouseSentById), warehouseSentByName: userName.get(r.warehouseSentById), stockOnDelivery: r.stockOnDelivery, quoteId: oid(r.quoteId), sample: r.sample || undefined,
       taxes: (iTaxes.get(r.id) ?? []).map((x) => clean({ rateId: o(x.rateId), name: x.name, kind: x.kind, rate: num(x.rate), inclusive: !!x.inclusive })),
       // office copy (docs 11): masked for people who neither see costs nor approve (books-mask.ts)
       officeCosts: iCosts.has(r.id)
@@ -197,7 +199,7 @@ export function toDb(t: BookRows): Db {
     clean({
       id: id(r.id), uuid: r.id, date: day(r.date), ts: ts(r), invoiceId: id(r.invoiceId), dealerId: r.dealerId,
       lines: (dLines.get(r.id) ?? []).map((l) => ({ productId: l.productId as string, qty: num(l.qty) })),
-      via: r.via, tripId: oid(r.tripId), parcelId: o(r.parcelId), receivedBy: r.receivedBy, note: r.note,
+      siteId: o(r.siteId), subInvoiceId: o(r.subInvoiceId), via: r.via, tripId: oid(r.tripId), parcelId: o(r.parcelId), receivedBy: r.receivedBy, note: r.note,
       cancelled: r.cancelled || undefined, credit: onum(r.credit), sample: r.sample || undefined,
     }),
   );
@@ -267,7 +269,7 @@ export function toDb(t: BookRows): Db {
 
   return {
     v: 1,
-    seq: { id: 0, ts: 0, fo: seq.fo ?? 1, inv: seq.inv ?? 1, imp: seq.imp ?? 1, exp: seq.exp ?? 1, pb: seq.pb ?? 1, trip: seq.trip, est: seq.est, qt: seq.qt, fa: seq.fa, pd: seq.pd },
+    seq: { si: seq.si, id: 0, ts: 0, fo: seq.fo ?? 1, inv: seq.inv ?? 1, imp: seq.imp ?? 1, exp: seq.exp ?? 1, pb: seq.pb ?? 1, trip: seq.trip, est: seq.est, qt: seq.qt, fa: seq.fa, pd: seq.pd },
     company: clean({
       name: c.name ?? '', tagline: c.tagline ?? '', phone: c.phone ?? '', address: c.address ?? '', invoicePrefix: c.invoicePrefix ?? '', invoiceNote: c.invoiceNote ?? '',
       logo: c.logoUrl ?? '', salesTarget: onum(c.salesTarget), courier: o(c.courierSettings), messaging: o(c.messagingSettings), tax: o(c.taxSettings),
@@ -303,10 +305,15 @@ export function toDb(t: BookRows): Db {
     imports,
     dealers: t.Dealer.map((r) => clean({ id: r.id, name: r.name, owner: r.owner, phone: r.phone, area: r.area, address: r.address, opening: num(r.opening), terms: r.terms, limit: num(r.creditLimit), days: num(r.days), salesId: r.salesId ?? '', courier: r.courier || undefined, sample: r.sample || undefined, custom: r.custom ?? {} })),
     invoices,
+    subInvoices: (t.SubInvoice ?? []).filter(r => !r.cancelledAt && r.companyId === 1).map(r => clean({
+      id: r.id, invoiceId: id(r.invoiceId), date: day(r.date), status: r.status, decidedBy: o(r.decidedById), createdBy: o(r.createdBy), createdByName: userName.get(r.createdBy),
+      decidedByName: userName.get(r.decidedById), decidedOn: tday(r.decidedAt), decisionNote: r.decisionNote || undefined,
+      lines: (subLines.get(r.id) ?? []).map(l => ({ productId: l.productId, qty: num(l.qty) })),
+    })),
     deliveries,
     returns,
     quotes,
-    collections: t.Collection.map((r) => clean({ id: r.id, date: day(r.date), ts: ts(r), dealerId: r.dealerId, invoiceId: r.invoiceId ? id(r.invoiceId) : '', amount: num(r.amount), method: r.method, collectedBy: r.collectedById ?? '', attachments: o(r.attachments) })),
+    collections: t.Collection.map((r) => clean({ transactionRef: o(r.transactionRef), id: r.id, date: day(r.date), ts: ts(r), dealerId: r.dealerId, invoiceId: r.invoiceId ? id(r.invoiceId) : '', amount: num(r.amount), method: r.method, collectedBy: r.collectedById ?? '', attachments: o(r.attachments) })),
     messages: t.MessageLog.map((r) => clean({ id: r.id, date: day(r.date), ts: ts(r), kind: r.kind, channel: r.channel, to: r.to, dealerId: r.dealerId ?? '', text: r.text, status: r.status, error: o(r.error), ref: o(r.ref), name: o(r.name), test: r.test || undefined })),
     expenses,
     vehicles: t.Vehicle.map((r) =>

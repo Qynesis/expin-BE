@@ -78,7 +78,7 @@ export class BooksController {
   }
 
   @Get('books/version')
-  async version() {
-    return { version: await this.books.version() };
+  async version(@Ctx() who: AuthUser) {
+    return { version: await this.books.versionFor(who) };
   }
 }

@@ -18,6 +18,8 @@ const FIELD_LABELS: Record<string, string> = {
 
 /** Unique indexes written in raw SQL (prisma/sql/01) have no column list – name them here. */
 const UNIQUE_INDEX_MESSAGES: Record<string, string> = {
+  invoice_reserved_number: 'This invoice number is already used. Choose another or use automatic numbering.',
+  collection_transaction_ref_unique: 'This dealer already has a payment with that method and reference.',
   product_code_unique: 'Another product already uses that code.',
   product_barcode_unique: 'Another product already uses that barcode.',
   one_main_site: 'There can be only one main warehouse.',

@@ -73,3 +73,26 @@ describe('fromDb (a backup → table rows)', () => {
     expect(ids.ref('')).toBeNull();
   });
 });
+
+it('restores the same child numbers, dispatch links, counter and payment references', () => {
+  const db = backup();
+  db.seq.si = 9;
+  db.subInvoices = [{ id: 'SI-2', invoiceId: 'INV-1', date: '2026-11-20', status: 'approved', lines: [{ productId: 'p1', qty: 2 }] }];
+  db.deliveries![0].subInvoiceId = 'SI-2';
+  db.collections[0].transactionRef = '0002';
+  const { rows, company, counters } = fromDb(db);
+  expect(counters.si).toBe(9);
+  const restored = toDb(asTables(rows, company));
+  expect(restored.subInvoices).toMatchObject([{ id: 'SI-2', invoiceId: 'INV-1', status: 'approved', lines: [{ qty: 2 }] }]);
+  expect(restored.deliveries![0].subInvoiceId).toBe('SI-2');
+  expect(restored.collections[0].transactionRef).toBe('0002');
+});
+
+it('keeps null for awaiting handoff and omits it for legacy bills', () => {
+  const db = backup();
+  for (const warehouseId of [null, undefined]) {
+    db.invoices[0].warehouseId = warehouseId;
+    const { rows, company } = fromDb(db);
+    expect(toDb(asTables(rows, company)).invoices[0].warehouseId).toBe(warehouseId);
+  }
+});

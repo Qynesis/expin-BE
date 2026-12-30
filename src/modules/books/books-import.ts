@@ -14,6 +14,7 @@
  */
 /* oxlint-disable typescript/no-explicit-any -- rows are plain JSON for jsonb_populate_recordset */
 import { randomUUID } from 'node:crypto';
+import { siteStock } from '../../shared/domain/calc/warehouse.js';
 import { invTaxLines, invTotal } from '../../shared/domain/calc/dealers.js';
 import type { Db } from '../../shared/domain/types.js';
 
@@ -77,6 +78,7 @@ export function fromDb(input: Db): { rows: ImportRows; counters: Record<string, 
   // ---------------------------------------------------------------- master data
   for (const c of db.categories) put('Category', { id: ids.id(c.id), name: c.name, parentId: ids.ref(c.parentId), legacyId: UUID.test(c.id) ? null : c.id });
   for (const f of db.fieldDefs ?? []) put('FieldDef', { id: ids.id(f.id), entity: f.entity, label: f.label, type: f.type, options: f.options ?? [] });
+  const balances = siteStock(db);
   for (const p of db.products) {
     const id = ids.id(p.id);
     put('Product', {
@@ -87,7 +89,12 @@ export function fromDb(input: Db): { rows: ImportRows; counters: Record<string, 
     for (const s of new Set(p.supplierIds ?? [])) put('ProductSupplier', { productId: id, supplierId: ids.id(s) });
     for (const r of p.recipe ?? []) put('RecipeLine', { id: randomUUID(), productId: id, materialId: ids.id(r.productId), qty: r.qty });
     // the stock ledger starts from today's stock (08 §8.2 step 7): history stays readable from the documents
-    put('StockMove', { id: randomUUID(), productId: id, date: new Date().toISOString().slice(0, 10), qty: p.stock ?? 0, kind: 'opening', refType: 'restore', refId: id, refNo: 'Restored' });
+    const bySite = balances.qty.get(p.id) ?? { '': p.stock ?? 0 };
+    for (const [site, qty] of Object.entries(bySite)) {
+      if (!qty && site !== balances.mainId) continue;
+      put('StockMove', { id: randomUUID(), productId: id, siteId: site === balances.mainId ? null : ids.ref(site),
+        date: new Date().toISOString().slice(0, 10), qty, kind: 'opening', refType: 'restore', refId: id, refNo: 'Restored' });
+    }
   }
   for (const w of db.warehouses ?? []) put('WarehouseSite', { id: ids.id(w.id), code: nz(w.code), name: w.name, address: w.address ?? '', area: w.area ?? '', city: w.city ?? '', manager: w.manager ?? '', phone: w.phone ?? '', capacity: w.capacity ?? '', note: w.note ?? '', main: !!w.main });
   for (const e of db.employees) {
@@ -236,8 +243,10 @@ export function fromDb(input: Db): { rows: ImportRows; counters: Record<string, 
     const id = ids.id(inv.id);
     const final = finalInv(inv);
     put('Invoice', {
-      id, no: final ? inv.id : null, status: inv.status, date: inv.date, dealerId: ids.id(inv.dealerId), soldById: ids.ref(inv.soldBy), terms: inv.terms ?? 'credit',
+      id, no: final ? inv.id : null, requestedNo: final ? null : inv.invoiceNo || null, status: inv.status, date: inv.date, dealerId: ids.id(inv.dealerId), soldById: ids.ref(inv.soldBy), terms: inv.terms ?? 'credit',
       discount: inv.discount ?? 0, received: inv.received ?? 0, method: inv.method ?? 'Cash', total: invTotal(inv), stockOnDelivery: !!inv.stockOnDelivery,
+      requiresWarehouse: inv.warehouseId !== undefined, warehouseId: ids.ref(inv.warehouseId ?? undefined),
+      warehouseSentOn: inv.warehouseSentOn ?? null, warehouseSentById: userRef(inv.warehouseSentById),
       quoteId: ids.ref(inv.quoteId ?? quoteOf.get(inv.id)), sample: !!inv.sample, finalizedAt: final ? (at(inv.ts) ?? null) : null, createdAt: at(inv.ts),
       officeNote: inv.officeNote ?? '', decisionNote: inv.approval?.note ?? '',
       // approvers are users, which a restore keeps as they are: only real user ids are linked
@@ -274,10 +283,22 @@ export function fromDb(input: Db): { rows: ImportRows; counters: Record<string, 
       kmEnd: nz(v.kmEnd), doneOn: nz(v.doneOn), receivedBy: nz(v.receivedBy), deliveryNote: nz(v.deliveryNote), note: v.note ?? '', createdAt: at(v.ts),
     });
   }
+  const dispatched = new Set((db.deliveries ?? []).map(d => d.subInvoiceId));
+  for (const child of db.subInvoices ?? []) {
+    put('SubInvoice', {
+      companyId: 1,
+      id: child.id, invoiceId: ids.id(child.invoiceId), date: child.date,
+      status: dispatched.has(child.id) ? 'approved' : child.status ?? 'pending',
+      decidedAt: child.decidedOn ? child.decidedOn + 'T06:00:00.000Z' : null,
+      decisionNote: child.decisionNote ?? '', decidedById: userRef(child.decidedBy),
+      createdBy: child.createdBy ?? null,
+    });
+    for (const l of child.lines) put('SubInvoiceLine', { subInvoiceId: child.id, productId: ids.id(l.productId), qty: l.qty });
+  }
   for (const d of db.deliveries ?? []) {
     const id = ids.id(d.id);
     put('Delivery', {
-      id, no: d.id, date: d.date, invoiceId: ids.id(d.invoiceId), dealerId: ids.id(d.dealerId), via: d.via ?? 'own', tripId: ids.ref(d.tripId), parcelId: ids.ref(d.parcelId),
+      id, siteId: ids.ref(d.siteId), subInvoiceId: d.subInvoiceId ?? null, no: d.id, date: d.date, invoiceId: ids.id(d.invoiceId), dealerId: ids.id(d.dealerId), via: d.via ?? 'own', tripId: ids.ref(d.tripId), parcelId: ids.ref(d.parcelId),
       receivedBy: d.receivedBy ?? '', note: d.note ?? '', cancelled: !!d.cancelled, credit: nz(d.credit), sample: !!d.sample, createdAt: at(d.ts),
     });
     for (const l of d.lines) put('DeliveryLine', { id: randomUUID(), deliveryId: id, productId: ids.id(l.productId), qty: l.qty });
@@ -292,6 +313,7 @@ export function fromDb(input: Db): { rows: ImportRows; counters: Record<string, 
   }
   for (const c of db.collections) {
     put('Collection', {
+      transactionRef: c.transactionRef?.trim() || null,
       id: ids.id(c.id), date: c.date, dealerId: ids.id(c.dealerId), invoiceId: ids.ref(c.invoiceId), amount: c.amount, method: c.method, collectedById: ids.ref(c.collectedBy),
       attachments: c.attachments ?? null, createdAt: at(c.ts),
     });
@@ -393,6 +415,7 @@ export function fromDb(input: Db): { rows: ImportRows; counters: Record<string, 
   const s = db.seq as unknown as Record<string, number | undefined>;
   const counters: Record<string, number> = {
     inv: s.inv ?? 1, fo: s.fo ?? 1, imp: s.imp ?? 1, exp: s.exp ?? 1, pb: s.pb ?? 1, trip: s.trip ?? 1, est: s.est ?? 1, qt: s.qt ?? 1, fa: s.fa ?? 1, pd: s.pd ?? 1,
+    si: Math.max(s.si ?? 1, 1 + highest(db.subInvoices)),
     dl: 1 + highest((db.deliveries ?? []).filter((d) => !d.cancelled)),
     cl: 1 + highest((db.deliveries ?? []).filter((d) => d.cancelled)),
     rt: 1 + highest(db.returns),

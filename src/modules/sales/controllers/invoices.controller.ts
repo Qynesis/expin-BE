@@ -16,8 +16,8 @@ const idOrNo = z.string().trim().min(1).max(60);
  * Bills and estimates (docs 04 §4.5). Screen: sell (edit to change); dealers/deliveries/cashbook may view.
  *
  * GET    /api/v1/invoices                ?status(draft|pending|declined|final)&mine&dealerId&soldById&pending&sample&from&to&q&page&size  (+ totalAmount)
- * GET    /api/v1/invoices/:idOrNo        lines, taxes, deliveries, returns, collections, toGo, deliveryStatus, due
- * POST   /api/v1/invoices                { dealerId, date, lines, taxes, discount, received, method, final (admins), submit, officeCosts, officeNote, deliverNow?, quoteId? }
+ * GET    /api/v1/invoices/:idOrNo        lines, taxes, warehouseId, warehouseSentOn, subInvoices, deliveries, returns, collections, toGo, deliveryStatus, due
+ * POST   /api/v1/invoices                { invoiceNo?, dealerId, date, lines, taxes, discount, received, method, final (admins), submit, officeCosts, officeNote, deliverNow?, quoteId? }
  *                                         lines[]: { productId, qty, price, discount?, free?: replacement|gift, returnId? }  officeCosts[]: { kind, head?, label, amount, method }
  * PUT    /api/v1/invoices/:id            while draft, pending or declined (409 once final)
  * PUT    /api/v1/invoices/:id/replacements  sell or deliveries edit: { date, lines: [{ productId, qty, returnId?, date? }] } – the whole list (docs 14 §4a)

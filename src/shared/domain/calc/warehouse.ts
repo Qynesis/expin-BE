@@ -197,6 +197,9 @@ export const siteStock = (db: Db): SiteStock =>
     for (const o of db.factoryOrders) for (const r of o.receipts) add(o.productId, r.siteId, r.qty)
     for (const s of db.imports) if (s.direction !== 'export' && s.steps.warehouse?.date) add(s.productId, s.siteId, s.qty)
     for (const t of db.stockTransfers || []) for (const l of t.lines) { add(l.productId, t.from, -l.qty); add(l.productId, t.to, l.qty) }
+    for (const x of db.deliveries || []) {
+      if (x.siteId && !x.cancelled && !x.sample) for (const l of x.lines) add(l.productId, x.siteId, -l.qty)
+    }
     if (main) {
       for (const p of db.products) {
         const row = qty.get(p.id) || {}

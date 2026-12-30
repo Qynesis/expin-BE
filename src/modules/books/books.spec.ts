@@ -116,3 +116,61 @@ describe('present', () => {
     expect(out.m.a).toEqual({ sales: 2 });
   });
 });
+
+describe('warehouse tracking', () => {
+  it('shows closed and dispatched handoffs with actor names, hiding other sites and the user directory', () => {
+    const t = rows();
+    t.User = [{ id: U(21), name: 'Sender' }, { id: U(22), name: 'Planner' }, { id: U(23), name: 'Reviewer' }];
+    t.Employee[0].placeId = U(24);
+    t.WorkPlace = [{ id: U(24), siteId: U(25), kind: 'warehouse' }];
+    t.WarehouseSite = [{ id: U(25), name: 'East' }, { id: U(26), name: 'West', main: true }];
+    Object.assign(t.Invoice[0], { requiresWarehouse: true, warehouseId: U(25), warehouseSentById: U(21), warehouseSentOn: '2026-11-21' });
+    t.Invoice.push({ ...t.Invoice[0], id: U(27), no: 'INV-2', warehouseId: U(26) });
+    t.SubInvoice = [U(3), U(27)].map((invoiceId, i) => ({
+      id: 'SI-' + (i + 1), invoiceId, companyId: 1, date: '2026-11-22', createdBy: U(22),
+      status: 'approved', decidedById: U(23), decidedAt: '2026-11-23T01:00:00Z',
+    }));
+    t.Delivery = [U(3), U(27), U(3)].map((invoiceId, i) => ({
+      id: U(30 + i), invoiceId, no: 'DL-' + i, date: '2026-11-24', cancelled: i === 2,
+      siteId: i === 1 ? U(26) : U(25), subInvoiceId: i === 2 ? null : 'SI-' + (i + 1), receivedBy: 'Amin',
+    }));
+    const db = toDb(t);
+    for (const perms of [{ warehouse: 'view' }, { deliveries: 'view' }] as const) {
+      const result = maskForRole(db, who({ perms, employeeId: U(9) }));
+      expect(result.invoices).toMatchObject([{ id: 'INV-1', warehouseSentByName: 'Sender', warehouseSentOn: '2026-11-21' }]);
+      expect(result.subInvoices).toMatchObject([{ id: 'SI-1', createdByName: 'Planner', decidedByName: 'Reviewer', decidedOn: '2026-11-23' }]);
+      expect(result.deliveries).toMatchObject([{ subInvoiceId: 'SI-1', receivedBy: 'Amin' }, { cancelled: true }]);
+      expect(result.warehouses).toMatchObject([{ name: 'East' }]);
+      expect(result.users).toEqual([]);
+      expect(result.products[0].stock).toBe(0);
+    }
+    expect(db.products[0].stock).toBe(10);
+    expect(db.invoices).toHaveLength(3);
+  });
+
+  it('keeps drafts, unassigned bills and unrelated dispatches out of a warehouse-only view', () => {
+    const t = rows();
+    t.Invoice[0].requiresWarehouse = true;
+    t.Invoice[0].warehouseId = null;
+    t.Delivery = [{ id: U(44), invoiceId: U(3), no: 'DL-1' }];
+    const result = maskForRole(toDb(t), who({ perms: { warehouse: 'view' } }));
+    expect(result.invoices).toEqual([]);
+    expect(result.deliveries).toEqual([]);
+    expect(result.dealers).toEqual([]);
+  });
+});
+
+it('uses the current transfer, excluding future and cancelled orders, for handoff visibility', () => {
+  const t = rows();
+  t.Employee[0].placeId = U(20);
+  t.WorkPlace = [{ id: U(20), siteId: U(30) }, { id: U(21), siteId: U(31) }];
+  t.StaffTransfer = [
+    { employeeId: U(9), toId: U(21), date: '2020-01-01' },
+    { employeeId: U(9), toId: U(20), date: '2021-01-01', cancelled: true },
+    { employeeId: U(9), toId: U(20), date: '2099-01-01' },
+  ];
+  Object.assign(t.Invoice[0], { requiresWarehouse: true, warehouseId: U(31) });
+  t.Invoice.push({ ...t.Invoice[0], id: U(32), no: 'INV-2', warehouseId: U(30) });
+  const result = maskForRole(toDb(t), who({ perms: { warehouse: 'view' }, employeeId: U(9) }));
+  expect(result.invoices.map(i => i.id)).toEqual(['INV-1']);
+});

@@ -32,6 +32,17 @@ describe('API gate (e2e)', () => {
       .expect(401)
       .expect((r) => expect(r.body).toMatchObject({ error: 'Please sign in again.' })));
 
+  it.each([
+    ['post', 'send-to-warehouse'],
+    ['post', 'sub-invoices'],
+    ['post', 'sub-invoices/SI-1/review'],
+    ['delete', 'sub-invoices/SI-1'],
+  ] as const)('registers %s /invoices/:id/%s behind authentication', async (method, path) => {
+    await request(app.getHttpServer())[method](`/api/v1/invoices/00000000-0000-4000-8000-000000000001/${path}`)
+      .expect(401)
+      .expect(r => expect(r.body.code).toBe('UNAUTHENTICATED'));
+  });
+
   it('a malformed token is refused without touching the database', () =>
     request(app.getHttpServer()).get('/api/v1/me').set('Authorization', 'Bearer not-a-token').expect(401));
 

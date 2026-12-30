@@ -1,7 +1,7 @@
 # exin-be API reference
 
 **Generated** by `exin-app/scripts/gen-api.ts` from exin-be's controllers, services and zod DTOs – do not edit by hand;
-run `npm run gen:api` in exin-app after any backend change. 379 routes in 31 areas.
+run `npm run gen:api` in exin-app after any backend change. 385 routes in 31 areas.
 
 All paths are under `/api/v1`. Send `Authorization: Bearer <token>` except on *public* routes, and an
 `Idempotency-Key` on every change. Answers: money and quantities are numbers, business days `YYYY-MM-DD`,
@@ -13,7 +13,7 @@ moments ISO timestamps; lists are `{ items, page, size, total, pages }`. Errors 
 Figures a role may not see (costs, profit, pay) are left out of answers.
 
 **In the app**: "Hook" is the RTK Query hook (`src/core/backend/endpoints/`); every route has one.
-"Screen" is ✓ when a screen of the app calls it (directly, or as an action through src/core/books/commands.ts) – 217 of 379 routes today. The rest are ready to
+"Screen" is ✓ when a screen of the app calls it (directly, or as an action through src/core/books/commands.ts) – 222 of 385 routes today. The rest are ready to
 use from code but have no form or button yet.
 
 ## Contents
@@ -29,10 +29,10 @@ use from code but have no form or button yet.
 - [Suppliers, purchases and warehouses](#purchasing) – 21
 - [Factories, orders and production](#factory) – 23
 - [Imports, exports and customs](#trade) – 21
-- [Dealers, bills, delivery and returns](#sales) – 28
+- [Dealers, bills, delivery and returns](#sales) – 33
 - [Transport, courier and messages](#logistics) – 20
 - [Employees, attendance, leave, payroll and reports](#people) – 38
-- [Expenses](#expenses) – 11
+- [Expenses](#expenses) – 12
 - [Cashbook, tax, fixed assets, investors and reports](#finance) – 43
 - [Email log](#email) – 3
 - [Health and status](#health) – 3
@@ -139,7 +139,7 @@ Body (`VerifyCodeBody`):
 |---|---|---|---|---|---|
 | GET | `/admins` | Superadmin | `useGetAdminsQuery` | ✓ | every admin: status, hold reason, last sign-in, who created them |
 | POST | `/admins` | Superadmin | `useCreateAdminMutation` | ✓ | { name, email?, phone?, password }  a new admin |
-| PUT | `/admins/:id/grants` | Superadmin | `useAdminsGrantsMutation` |  | { grants: ['records.edit', 'records.delete'] }  rights over saved records |
+| PUT | `/admins/:id/grants` | Superadmin | `useAdminsGrantsMutation` |  | { grants: ['records.edit', 'records.delete', 'subInvoices.approve'] }  rights over saved records |
 | GET | `/users` | admin | `useGetUsersQuery` | ✓ | ?page&size&q&status&roleId |
 | POST | `/users` | Superadmin | `useCreateUserMutation` | ✓ | Superadmin  { name, email?, phone?, password, roleId, employeeId? } |
 | DELETE | `/users/:id` | Superadmin | `useDeleteUserMutation` | ✓ | Superadmin |
@@ -179,7 +179,7 @@ Body (`GrantsBody`):
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `grants` | `records.edit` \| `records.delete`[] | yes |  |
+| `grants` | `records.edit` \| `records.delete` \| `subInvoices.approve`[] | yes |  |
 
 #### GET `/users`
 
@@ -343,6 +343,7 @@ Body (`AccountHeadBody`):
 | `code` | string |  | max 20 chars, default "" |
 | `group` | `expense` \| `income` |  | default "expense" |
 | `note` | string |  | max 2000 chars, default "" |
+| `salesCost` | boolean |  | default false |
 
 #### PUT `/account-heads/:id`
 
@@ -354,6 +355,7 @@ Body (`AccountHeadBody`):
 | `code` | string |  | max 20 chars, default "" |
 | `group` | `expense` \| `income` |  | default "expense" |
 | `note` | string |  | max 2000 chars, default "" |
+| `salesCost` | boolean |  | default false |
 
 #### POST `/account-heads/:id/archive`
 
@@ -498,7 +500,7 @@ Query (`ProductListQuery`):
 | `page` | integer |  | ≥ 1, ≤ 9007199254740991, default 1 |
 | `size` | integer |  | ≥ 1, ≤ 200, default 25 |
 | `q` | string |  | max 100 chars |
-| `kind` | `finished` \| `raw` \| `packaging` |  |  |
+| `kind` | `finished` \| `raw` \| `packaging` \| `gift` |  |  |
 | `categoryId` | id |  |  |
 | `archived` | `true` \| `false` |  |  |
 | `lowStock` | `true` \| `false` |  |  |
@@ -512,7 +514,7 @@ Body (`ProductBody`):
 | `code` | string |  | max 40 chars, default "" |
 | `name` | string | yes | min 1 chars, max 200 chars |
 | `categoryId` | null or id |  |  |
-| `kind` | `finished` \| `raw` \| `packaging` |  | default "finished" |
+| `kind` | `finished` \| `raw` \| `packaging` \| `gift` |  | default "finished" |
 | `unit` | string | yes | min 1 chars, max 20 chars |
 | `pack` | string |  | max 60 chars, default "" |
 | `cost` | number |  |  |
@@ -537,7 +539,7 @@ Body (`UpdateProductBody`):
 | `code` | string |  | max 40 chars, default "" |
 | `name` | string |  | min 1 chars, max 200 chars |
 | `categoryId` | null or id |  |  |
-| `kind` | `finished` \| `raw` \| `packaging` |  | default "finished" |
+| `kind` | `finished` \| `raw` \| `packaging` \| `gift` |  | default "finished" |
 | `unit` | string |  | min 1 chars, max 20 chars |
 | `pack` | string |  | max 60 chars, default "" |
 | `cost` | number |  |  |
@@ -1437,25 +1439,30 @@ Body (`TradeBody`):
 | Method | Path | Who | Hook | Screen | What |
 |---|---|---|---|---|---|
 | GET | `/collections` | cashbook or sell or dealers: view | `useGetCollectionsQuery` | ✓ | ?dealerId&collectedById&from&to&page&size   (+ totalAmount) |
-| POST | `/collections` | cashbook or sell: edit | `useCollectionsCollectMutation` | ✓ | { dealerId, invoiceId?, date, amount, method, collectedById?, attachments? } → + new due |
+| POST | `/collections` | cashbook or sell: edit | `useCollectionsCollectMutation` | ✓ | { dealerId, invoiceId?, date, amount, method, collectedById?, transactionRef?, attachments? } → + new due |
 | GET | `/dealers` | dealers or sell or deliveries or cashbook: view | `useGetDealersQuery` | ✓ | ?page&size&q&area&salesId&withDue&owing |
 | POST | `/dealers` | dealers: edit | `useDealersCreateMutation` | ✓ |  |
 | DELETE | `/dealers/:id` | dealers: edit | `useDealersRemoveMutation` |  | only without bills or payments |
 | GET | `/dealers/:id` | dealers or sell or deliveries or cashbook: view | `useDealersGetQuery` |  | details + ledger (debts with due dates, open bills, due, overdue days, payments) |
 | PUT | `/dealers/:id` | dealers: edit | `useDealersUpdateMutation` | ✓ |  |
 | GET | `/deliveries` | deliveries or sell or dealers: view | `useGetDeliveriesQuery` | ✓ | ?invoiceId&dealerId&tripId&cancelled&from&to&q |
-| POST | `/deliveries` | deliveries: edit | `useDeliveriesRecordMutation` | ✓ | { invoiceId, date, lines: [{ productId, qty }], via, tripId?, parcelId?, receivedBy, note } |
-| DELETE | `/deliveries/:id` | deliveries: edit | `useDeliveriesUndoMutation` | ✓ | undo (goods back to stock; refused under a return) |
+| POST | `/deliveries` | deliveries or warehouse: edit | `useDeliveriesRecordMutation` | ✓ | { invoiceId, subInvoiceId?, siteId?, date, lines: [{ productId, qty }], via, tripId?, parcelId?, receivedBy, note } |
+| DELETE | `/deliveries/:id` | deliveries or warehouse: edit | `useDeliveriesUndoMutation` | ✓ | undo (goods back to stock; refused under a return) |
 | GET | `/deliveries/loading-list` | deliveries or sell or warehouse: view | `useGetLoadingListQuery` | ✓ | per item: still to go, stock, bills, short |
-| GET | `/deliveries/pending` | deliveries or sell: view | `useGetPendingDeliveriesQuery` | ✓ | the queue: bills with goods still to go, oldest first |
+| GET | `/deliveries/pending` | deliveries or warehouse or sell: view | `useGetPendingDeliveriesQuery` | ✓ | the queue: bills with goods still to go, oldest first |
 | GET | `/invoices` | sell or dealers or deliveries or cashbook: view | `useGetInvoicesQuery` | ✓ | ?status(draft\|pending\|declined\|final)&mine&dealerId&soldById&pending&sample&from&to&q&page&size  (+ totalAmount) |
-| POST | `/invoices` | sell: edit | `useInvoicesCreateMutation` | ✓ | { dealerId, date, lines, taxes, discount, received, method, final (admins), submit, officeCosts, officeNote, deliverNow?, quoteId? } |
+| POST | `/invoices` | sell: edit | `useInvoicesCreateMutation` | ✓ | { invoiceNo?, dealerId, date, lines, taxes, discount, received, method, final (admins), submit, officeCosts, officeNote, deliverNow?, quoteId? } |
 | DELETE | `/invoices/:id` | sell: edit | `useInvoicesRemoveMutation` | ✓ | draft/pending/declined; a final bill only with records.delete + ?reason= |
 | PUT | `/invoices/:id` | sell: edit | `useInvoicesUpdateMutation` |  | while draft, pending or declined (409 once final) |
 | POST | `/invoices/:id/approve` | admin (Superadmin or Admin) – pending bills only | `useInvoicesApproveMutation` | ✓ | admins: { date, note? } pending → final (docs 11) |
-| POST | `/invoices/:id/close-remainder` | deliveries: edit | `useInvoicesCloseMutation` | ✓ | { date, credit, note }  CL-n, no stock move |
+| POST | `/invoices/:id/close-remainder` | deliveries or warehouse: edit | `useInvoicesCloseMutation` | ✓ | { date, credit, note }  CL-n, no stock move |
 | POST | `/invoices/:id/decline` | admin (Superadmin or Admin) – pending bills only | `useInvoicesDeclineMutation` | ✓ | admins: { reason } pending → declined |
-| GET | `/invoices/:idOrNo` | sell or dealers or deliveries or cashbook: view | `useInvoicesGetQuery` |  | lines, taxes, deliveries, returns, collections, toGo, deliveryStatus, due |
+| PUT | `/invoices/:id/replacements` | sell or deliveries: edit | `useInvoicesReplacementsMutation` | ✓ | sell or deliveries edit: { date, lines: [{ productId, qty, returnId?, date? }] } – the whole list (docs 14 §4a) |
+| POST | `/invoices/:id/send-to-warehouse` | admin | `useInvoicesHandoffMutation` | ✓ | { siteId, date } |
+| POST | `/invoices/:id/sub-invoices` | sell or deliveries or warehouse: edit | `useInvoicesPlanMutation` | ✓ | { date, lines: [{ productId, qty }] } |
+| DELETE | `/invoices/:id/sub-invoices/:number` | sell or deliveries or warehouse: edit | `useInvoicesCancelMutation` | ✓ | cancel before dispatch |
+| POST | `/invoices/:id/sub-invoices/:number/review` | Superadmin or admin granted subInvoices.approve | `useInvoicesReviewMutation` | ✓ | { decision, reason? } Declines require a reason of 3–500 characters. |
+| GET | `/invoices/:idOrNo` | sell or dealers or deliveries or cashbook: view | `useInvoicesGetQuery` |  | lines, taxes, warehouseId, warehouseSentOn, subInvoices, deliveries, returns, collections, toGo, deliveryStatus, due |
 | GET | `/quotes` | sell or dealers: view | `useQuotesQuery` |  | ?status&dealerId&from&to&q |
 | POST | `/quotes` | sell: edit | `useQuotesCreateQuoteMutation` | ✓ | QT-n |
 | DELETE | `/quotes/:id` | sell: edit | `useQuotesRemoveQuoteMutation` | ✓ | not once billed |
@@ -1491,11 +1498,12 @@ Body (`CollectionBody`):
 | `amount` | number | yes |  |
 | `method` | string | yes | min 1 chars, max 40 chars |
 | `collectedById` | id |  |  |
+| `transactionRef` | string |  | max 100 chars |
 | `attachments` | object[] |  |  |
-| `attachments[].id` | id | yes |  |
-| `attachments[].name` | string | yes | max 200 chars |
+| `attachments[].id` | string | yes |  |
+| `attachments[].name` | string | yes | max 255 chars |
 | `attachments[].type` | string | yes | max 100 chars |
-| `attachments[].size` | integer | yes | ≥ 0, ≤ 9007199254740991 |
+| `attachments[].size` | integer | yes | ≤ 9007199254740991 |
 
 #### GET `/dealers`
 
@@ -1573,9 +1581,11 @@ Body (`DeliveryBody`):
 |---|---|---|---|
 | `invoiceId` | id | yes |  |
 | `date` | date | yes |  |
+| `siteId` | id |  |  |
+| `subInvoiceId` | string |  |  |
 | `lines` | object[] | yes |  |
 | `lines[].productId` | id | yes |  |
-| `lines[].qty` | number | yes | ≥ 0 |
+| `lines[].qty` | number | yes |  |
 | `via` | `own` \| `courier` \| `pickup` \| `hired` |  | default "own" |
 | `tripId` | id |  |  |
 | `parcelId` | id |  |  |
@@ -1606,6 +1616,7 @@ Body (`InvoiceBody`):
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
+| `invoiceNo` | string or null |  |  |
 | `dealerId` | id | yes |  |
 | `date` | date | yes |  |
 | `soldById` | id |  |  |
@@ -1617,6 +1628,9 @@ Body (`InvoiceBody`):
 | `lines[].productId` | id | yes |  |
 | `lines[].qty` | number | yes |  |
 | `lines[].price` | number | yes |  |
+| `lines[].discount` | number |  |  |
+| `lines[].free` | `replacement` \| `gift` \| `bonus` |  |  |
+| `lines[].returnId` | id |  |  |
 | `taxes` | object[] |  |  |
 | `taxes[].rateId` | id |  |  |
 | `taxes[].name` | string | yes | min 1 chars, max 60 chars |
@@ -1626,8 +1640,9 @@ Body (`InvoiceBody`):
 | `final` | boolean |  | default false |
 | `submit` | boolean |  | default false |
 | `officeNote` | string |  | max 1000 chars, default "" |
-| `officeCosts` | object[] |  | default [] |
+| `officeCosts` | object[] |  |  |
 | `officeCosts[].kind` | `transport` \| `cod` \| `loading` \| `packing` \| `other` | yes |  |
+| `officeCosts[].head` | string |  | max 80 chars |
 | `officeCosts[].label` | string |  | max 200 chars, default "" |
 | `officeCosts[].amount` | number | yes |  |
 | `officeCosts[].method` | string | yes | min 1 chars, max 40 chars |
@@ -1640,6 +1655,7 @@ Body (`InvoiceBody`):
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
+| `invoiceNo` | string or null |  |  |
 | `dealerId` | id | yes |  |
 | `date` | date | yes |  |
 | `soldById` | id |  |  |
@@ -1651,6 +1667,9 @@ Body (`InvoiceBody`):
 | `lines[].productId` | id | yes |  |
 | `lines[].qty` | number | yes |  |
 | `lines[].price` | number | yes |  |
+| `lines[].discount` | number |  |  |
+| `lines[].free` | `replacement` \| `gift` \| `bonus` |  |  |
+| `lines[].returnId` | id |  |  |
 | `taxes` | object[] |  |  |
 | `taxes[].rateId` | id |  |  |
 | `taxes[].name` | string | yes | min 1 chars, max 60 chars |
@@ -1660,8 +1679,9 @@ Body (`InvoiceBody`):
 | `final` | boolean |  | default false |
 | `submit` | boolean |  | default false |
 | `officeNote` | string |  | max 1000 chars, default "" |
-| `officeCosts` | object[] |  | default [] |
+| `officeCosts` | object[] |  |  |
 | `officeCosts[].kind` | `transport` \| `cod` \| `loading` \| `packing` \| `other` | yes |  |
+| `officeCosts[].head` | string |  | max 80 chars |
 | `officeCosts[].label` | string |  | max 200 chars, default "" |
 | `officeCosts[].amount` | number | yes |  |
 | `officeCosts[].method` | string | yes | min 1 chars, max 40 chars |
@@ -1695,6 +1715,45 @@ Body (`DeclineBody`):
 |---|---|---|---|
 | `reason` | string | yes | min 3 chars, max 500 chars |
 
+#### PUT `/invoices/:id/replacements`
+
+Body (`ReplacementsBody`):
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `date` | date | yes |  |
+| `lines` | object[] | yes |  |
+| `lines[].productId` | id | yes |  |
+| `lines[].qty` | number | yes |  |
+| `lines[].returnId` | id |  |  |
+| `lines[].date` | date |  |  |
+
+#### POST `/invoices/:id/send-to-warehouse`
+
+Body (`HandoffBody`):
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `siteId` | id | yes |  |
+| `date` | date | yes |  |
+
+#### POST `/invoices/:id/sub-invoices`
+
+Body (`PlanBody`):
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `date` | date | yes |  |
+| `lines` | object[] | yes |  |
+| `lines[].productId` | id | yes |  |
+| `lines[].qty` | number | yes |  |
+
+#### POST `/invoices/:id/sub-invoices/:number/review`
+
+Body (`SalesReviewBody`):
+
+`object`
+
 #### GET `/quotes`
 
 Query (`QuoteListQuery`):
@@ -1726,6 +1785,9 @@ Body (`QuoteBody`):
 | `lines[].productId` | id | yes |  |
 | `lines[].qty` | number | yes |  |
 | `lines[].price` | number | yes |  |
+| `lines[].discount` | number |  |  |
+| `lines[].free` | `replacement` \| `gift` \| `bonus` |  |  |
+| `lines[].returnId` | id |  |  |
 
 #### PUT `/quotes/:id`
 
@@ -1744,6 +1806,9 @@ Body (`QuoteBody`):
 | `lines[].productId` | id | yes |  |
 | `lines[].qty` | number | yes |  |
 | `lines[].price` | number | yes |  |
+| `lines[].discount` | number |  |  |
+| `lines[].free` | `replacement` \| `gift` \| `bonus` |  |  |
+| `lines[].returnId` | id |  |  |
 
 #### POST `/quotes/:id/status`
 
@@ -2575,6 +2640,7 @@ Body (`PlaceBody`):
 | GET | `/expenses/heads` | expenses: view | `useGetExpenseHeadsQuery` | ✓ | heads to choose from |
 | GET | `/expenses/heads/:head` | expenses: view | `useGetExpenseHeadQuery` |  | ?from&to   ONE CLICK: every record of one head |
 | GET | `/expenses/overview` | expenses: view | `useGetExpenseOverviewQuery` | ✓ | ?from&to   totals per head + due / paid ahead |
+| GET | `/expenses/sales-costs` | expenses or reports: view | `useExpensesSalesCostsQuery` |  | ?from&to   costs booked from final bills + free goods at cost (docs 14 §6); expenses or reports view |
 
 #### POST `/expense-accounts`
 
@@ -2668,6 +2734,15 @@ Query (`RangeQuery`):
 | `to` | date |  |  |
 
 #### GET `/expenses/overview`
+
+Query (`RangeQuery`):
+
+| Field | Type | Required | Notes |
+|---|---|---|---|
+| `from` | date |  |  |
+| `to` | date |  |  |
+
+#### GET `/expenses/sales-costs`
 
 Query (`RangeQuery`):
 
@@ -3759,7 +3834,7 @@ Query (`RawMaterialsQuery`):
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `kind` | `all` \| `raw` \| `packaging` \| `low` \| `archived` |  | default "all" |
+| `kind` | `all` \| `raw` \| `packaging` \| `gift` \| `low` \| `archived` |  | default "all" |
 | `source` | `import` \| `supplier` \| `factory` \| `workshop` |  |  |
 | `categoryId` | string |  | max 60 chars |
 | `q` | string |  | max 100 chars |
@@ -3804,7 +3879,7 @@ Query (`ProductOverviewQuery`):
 
 | Field | Type | Required | Notes |
 |---|---|---|---|
-| `kind` | `finished` \| `raw` \| `packaging` \| `materials` |  |  |
+| `kind` | `finished` \| `raw` \| `packaging` \| `gift` \| `materials` |  |  |
 | `days` | integer |  | ≥ 7, ≤ 365, default 90 |
 
 #### GET `/transport/overview`

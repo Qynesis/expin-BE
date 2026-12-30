@@ -1,7 +1,3 @@
-/**
- * docs 14 §7a: cash on delivery. The cash taken when a COD bill is delivered is an ordinary
- * collection; delivery and transport staff may record it (only that, at most the bill's due).
- */
 import { describe, expect, it, vi } from 'vitest';
 import { Prisma } from '@prisma/client';
 import { DomainError } from '../../common/errors/domain.error.js';
@@ -37,7 +33,7 @@ const status = async (call: () => unknown) => Promise.resolve().then(call).then(
 
 vi.mock('../../infra/prisma/counters.js', () => ({ bumpBooksVersion: vi.fn() }));
 
-describe('cash on delivery (docs 14 §7a)', () => {
+describe('invoice payments', () => {
   const driver = who({ deliveries: 'edit' });
 
   it('a bill may take any advance, COD or credit; never more than the total', () => {
@@ -46,20 +42,24 @@ describe('cash on delivery (docs 14 §7a)', () => {
     expect(InvoiceSchema.parse({ ...base, terms: 'cod' }).received).toBe(0);
   });
 
-  it('delivery staff collect the cash of a COD bill, up to its due', async () => {
+  it('sales staff may collect up to the COD balance', async () => {
+    const seller = who({ sell: 'edit' });
     const { svc, created } = service('cod', 500);
-    expect(await status(() => svc.collect(driver, pay(500) as never))).toBe(200);
+    expect(await status(() => svc.collect(seller, pay(500) as never))).toBe(200);
     expect(created).toHaveBeenCalledOnce();
-    await expect(svc.collect(driver, pay(500.01) as never)).rejects.toThrow('Collected now can be at most the 500 still due on SB-9.');
+    await expect(svc.collect(seller, pay(500.01) as never)).rejects.toThrow('Collected now can be at most the 500 still due on SB-9.');
   });
 
-  it('delivery staff take no other payments', async () => {
+  it('delivery and transport edit rights alone cannot collect payments', async () => {
+    expect(await status(() => service('cod', 500).svc.collect(driver, pay(100) as never))).toBe(403);
+    expect(await status(() => service('cod', 500).svc.collect(who({ transport: 'edit' }), pay(100) as never))).toBe(403);
     expect(await status(() => service('credit', 500).svc.collect(driver, pay(100) as never))).toBe(403);
     expect(await status(() => service('cod', 500).svc.collect(driver, { ...pay(100), invoiceId: undefined } as never))).toBe(403);
     expect(await status(() => service('cod', 500).svc.collect(who({ deliveries: 'view' }), pay(100) as never))).toBe(403);
   });
 
-  it('cashbook keeps taking any payment, also above a COD bill\'s due (an advance)', async () => {
-    expect(await status(() => service('cod', 500).svc.collect(who({ cashbook: 'edit' }), pay(800) as never))).toBe(200);
+  it('cashbook rejects invoice overpayments but allows dealer advances', async () => {
+    expect(await status(() => service('cod', 500).svc.collect(who({ cashbook: 'edit' }), pay(800) as never))).toBe(400);
+    expect(await status(() => service('cod', 500).svc.collect(who({ cashbook: 'edit' }), { ...pay(800), invoiceId: undefined } as never))).toBe(200);
   });
 });

@@ -615,6 +615,8 @@ export interface InvoiceApproval {
   note?: string
 }
 export interface Invoice extends Dated {
+  /** Custom number reserved until approval. Final invoices use id. */
+  invoiceNo?: string
   id: string
   status: InvoiceStatus
   dealerId: string
@@ -629,6 +631,11 @@ export interface Invoice extends Dated {
    * goods are delivered, not when the bill is made. Older invoices took stock out at once.
    */
   stockOnDelivery?: boolean
+  /** null awaits handoff. Older bills and counter sales have no field. */
+  warehouseId?: string | null
+  warehouseSentOn?: ISODate
+  warehouseSentById?: string
+  warehouseSentByName?: string
   /** The estimate this invoice was made from. */
   quoteId?: string
   /** Sample data for trying the delivery section: never moves stock, never counts in sales or money. */
@@ -647,9 +654,24 @@ export interface QtyLine {
   productId: string
   qty: number
 }
+export interface SubInvoice {
+  createdByName?: string
+  createdBy?: string
+  decidedBy?: string
+  status: 'pending' | 'approved' | 'declined'
+  decisionNote?: string
+  decidedOn?: ISODate
+  decidedByName?: string
+  id: string
+  invoiceId: string
+  date: ISODate
+  lines: QtyLine[]
+}
 export type DeliveryVia = 'own' | 'courier' | 'pickup' | 'hired'
 /** Goods actually handed over against an invoice: all of it or part. Stock moves here. */
 export interface Delivery extends Dated {
+  subInvoiceId?: string
+  siteId?: string
   id: string
   invoiceId: string
   dealerId: string
@@ -735,6 +757,7 @@ export interface MessagingSettings {
   lastReminderRun?: ISODate
 }
 export interface Collection extends Dated {
+  transactionRef?: string
   id: string
   dealerId: string
   invoiceId: string
@@ -1043,6 +1066,7 @@ export interface PayrollRun extends Dated {
 
 /** Counters for ids and invoice/order numbers. */
 export interface Sequences {
+  si?: number
   id: number
   ts: number
   fo: number
@@ -1101,6 +1125,7 @@ export interface Db {
   parcels?: Parcel[]
   /** Missing in books saved before the delivery section was added. */
   deliveries?: Delivery[]
+  subInvoices?: SubInvoice[]
   returns?: SalesReturn[]
   quotes?: SalesQuote[]
   messages?: MessageLog[]

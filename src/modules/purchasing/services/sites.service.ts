@@ -131,6 +131,8 @@ export class SitesService {
     return this.prisma.tx(async (tx) => {
       const site = await tx.warehouseSite.findUnique({ where: { id } });
       if (!site) throw DomainError.notFound('That warehouse');
+      if (await tx.invoice.count({ where: { warehouseId: id } }))
+        throw DomainError.conflict('This warehouse is linked to dealer invoices and cannot be removed.');
       if (!site.main) {
         // what the site really holds after shortfalls at the main site are taken from it
         const { qty } = await this.stockBySite(tx);

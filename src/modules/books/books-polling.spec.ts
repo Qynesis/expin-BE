@@ -36,3 +36,19 @@ it('shares the books across polls but reads marks separately for each user', asy
   expect($queryRaw.mock.calls.map(call => call[1])).toEqual(['one', 'two']);
   expect($queryRawUnsafe).toHaveBeenCalledTimes(1);
 });
+
+it('expires site-filtered snapshots on a new business day while reusing the company data', async () => {
+  vi.useFakeTimers();
+  try {
+    const { books, $queryRawUnsafe } = setup();
+    const worker = { ...who, employeeId: 'staff', roleKey: 'staff', perms: { warehouse: 'view' as const } };
+    vi.setSystemTime(new Date('2026-12-01T17:59:00Z'));
+    const first = await books.forUser(worker);
+    expect(await books.versionFor(worker)).toBe(first.version);
+    vi.setSystemTime(new Date('2026-12-01T18:01:00Z'));
+    expect(await books.forUser(worker, first.version)).toHaveProperty('db');
+    expect($queryRawUnsafe).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
+});

@@ -9,6 +9,8 @@
  *           back to draft; an invoiced quote is locked.
  * Buying cost and profit are left out for roles without "see costs" / "see profit".
  */
+import { checkHandoff, handoffScope } from '../domain/warehouse-scope.js';
+import { automaticInvoiceNo, ensureNumberAvailable } from '../domain/invoice-number.js';
 import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { Prisma, type InvoiceLine, type TaxKind } from '@prisma/client';
@@ -90,6 +92,7 @@ export class InvoicesService {
   async list(who: AuthUser, q: InvoiceListQueryDto) {
     requireLevel(who, ['sell', 'dealers', 'deliveries', 'cashbook'], 'view');
     const where: Prisma.InvoiceWhereInput = {
+      AND: await handoffScope(this.prisma, who),
       ...(q.status ? { status: q.status } : {}),
       ...(q.mine ? { submittedById: who.userId } : {}),
       ...(q.dealerId ? { dealerId: q.dealerId } : {}),
@@ -99,7 +102,7 @@ export class InvoicesService {
       ...(q.q ? { OR: [{ no: { contains: q.q, mode: 'insensitive' } }, { dealer: { name: { contains: q.q, mode: 'insensitive' } } }] } : {}),
     };
     if (q.pending) {
-      const ids = await this.prisma.$queryRaw<{ id: string }[]>`SELECT DISTINCT "invoiceId" AS id FROM v_invoice_to_go WHERE "toGo" > 0`;
+      const ids = await this.prisma.$queryRaw<{ id: string }[]>`SELECT DISTINCT t."invoiceId" AS id FROM v_invoice_to_go t JOIN "Invoice" i ON i.id=t."invoiceId" WHERE t."toGo" > 0 AND (NOT i."requiresWarehouse" OR i."warehouseId" IS NOT NULL)`;
       where.id = { in: ids.map((x) => x.id) };
     }
     const [rows, total, sums] = await Promise.all([
@@ -108,7 +111,8 @@ export class InvoicesService {
       this.prisma.invoice.aggregate({ where: { ...where, status: 'final' }, _sum: { total: true, received: true } }),
     ]);
     const office = this.seesOffice(who);
-    return { ...toPage(office ? rows : rows.map(({ officeNote: _n, ...r }) => r), total, q), totalAmount: sums._sum.total ?? d(0), totalReceived: sums._sum.received ?? d(0) };
+    const bills = rows.map(r => ({ ...r, warehouseId: r.requiresWarehouse ? r.warehouseId : undefined }));
+    return { ...toPage(office ? bills : bills.map(({ officeNote: _n, ...r }) => r), total, q), totalAmount: sums._sum.total ?? d(0), totalReceived: sums._sum.received ?? d(0) };
   }
 
   /** One bill with lines, taxes, deliveries, returns, collections, what is still to go and what is due. */
@@ -116,12 +120,13 @@ export class InvoicesService {
     requireLevel(who, ['sell', 'dealers', 'deliveries', 'cashbook'], 'view');
     const isId = /^[0-9a-f-]{36}$/i.test(idOrNo);
     const inv = await this.prisma.invoice.findFirst({
-      where: isId ? { id: idOrNo } : { no: idOrNo },
+      where: { ...(isId ? { id: idOrNo } : { no: idOrNo }), AND: await handoffScope(this.prisma, who) },
       include: {
         dealer: { select: { id: true, name: true, phone: true, area: true, address: true, terms: true, days: true } },
         soldBy: { select: { id: true, name: true } },
         lines: { orderBy: { position: 'asc' }, include: { product: { select: { name: true, unit: true } } } },
         taxes: true,
+        subInvoices: { where: { cancelledAt: null }, orderBy: { createdAt: 'asc' }, include: { lines: true } },
         deliveries: { orderBy: [{ date: 'asc' }, { createdAt: 'asc' }], include: { lines: true } },
         returns: { orderBy: [{ date: 'asc' }, { createdAt: 'asc' }], include: { lines: true } },
         collections: { orderBy: [{ date: 'asc' }, { createdAt: 'asc' }] },
@@ -147,6 +152,7 @@ export class InvoicesService {
       : undefined;
     return {
       ...inv,
+      warehouseId: inv.requiresWarehouse ? inv.warehouseId : undefined,
       lines: inv.lines.map((l) => this.shapeLine(who, l)),
       toGo: Object.fromEntries(toGo),
       deliveryStatus,
@@ -201,11 +207,13 @@ export class InvoicesService {
         quoteId = q.id;
       }
 
+      if (dto.invoiceNo) await ensureNumberAvailable(tx, dto.invoiceNo, id);
       const taxRows = totals.taxes.map(({ amount, ...t }) => ({ ...t, kind: t.kind as TaxKind, rate: d(t.rate), amount }));
       const costRows = dto.officeCosts.map((c, i) => ({ kind: c.kind, head: c.head ?? null, label: c.label, amount: round2(c.amount), method: c.method, sort: i }));
       const status = dto.submit && !dto.final ? ('pending' as const) : ('draft' as const);
       const data = {
         date, dealerId: dealer.id, soldById: dto.soldById ?? null, terms, discount: round2(dto.discount), received: round2(dto.received), method: dto.method,
+        ...(dto.invoiceNo !== undefined ? { requestedNo: dto.invoiceNo || null } : {}),
         total: totals.total, stockOnDelivery: true, sample: dealer.sample, quoteId, officeNote: dto.officeNote, status,
         // sent (again) for approval: who and when; the earlier decision is cleared
         ...(status === 'pending' ? { submittedById: who.userId, submittedAt: new Date(), decidedById: null, decidedAt: null, decisionNote: '' } : {}),
@@ -218,12 +226,12 @@ export class InvoicesService {
         const done = await this.finalizeInTx(tx, who, inv.id, { deliverNow: dto.deliverNow });
         await this.audit.inTx(tx, who, { action: 'invoice.finalized', target: `invoice:${inv.id}`, detail: { no: done.no, total: totals.total.toString(), officeCosts: costRows.length } });
         await bumpBooksVersion(tx);
-        return { id: inv.id, no: done.no, status: 'final' as const, total: inv.total, net: totals.net, tax: totals.tax, warnings: done.warnings };
+        return { id: inv.id, no: done.no, status: 'final' as const, warehouseId: dto.deliverNow || dealer.sample ? undefined : null, total: inv.total, net: totals.net, tax: totals.tax, warnings: done.warnings };
       }
       await bumpBooksVersion(tx);
       const action = status === 'pending' ? 'invoice.submitted' : wasPending ? 'invoice.withdrawn' : id ? 'invoice.draft_updated' : 'invoice.draft_created';
       await this.audit.inTx(tx, who, { action, target: `invoice:${inv.id}`, detail: { total: totals.total.toString(), dealerId: dealer.id } });
-      return { id: inv.id, no: null, status, total: inv.total, net: totals.net, tax: totals.tax, warnings: [] as string[] };
+      return { id: inv.id, no: null, invoiceNo: inv.requestedNo, status, total: inv.total, net: totals.net, tax: totals.tax, warnings: [] as string[] };
     });
   }
 
@@ -275,6 +283,7 @@ export class InvoicesService {
       const inv = await tx.invoice.findUnique({ where: { id }, select: { id: true, no: true, status: true, sample: true, stockOnDelivery: true, lines: { orderBy: { position: 'asc' } } } });
       if (!inv) throw DomainError.notFound('That bill');
       if (inv.status !== 'final') throw DomainError.conflict('Add replacements while making the bill; this one is not approved yet.');
+      await checkHandoff(tx, who, id);
       if (inv.sample) throw DomainError.conflict('Sample bills cannot take replacements.');
       if (!inv.stockOnDelivery) throw DomainError.conflict(`Bill ${inv.no} is an old bill whose stock left when it was billed. Record the replacement on a new bill.`);
 
@@ -311,12 +320,17 @@ export class InvoicesService {
         return m;
       };
       const before = sumBy(old), after = sumBy(wanted), sold = sumBy(kept), out = sumBy(gone);
+      const held = await tx.subInvoiceLine.groupBy({
+        by: ['productId'], _sum: { qty: true },
+        where: { subInvoice: { invoiceId: id, cancelledAt: null, delivery: null } },
+      });
+      for (const row of held) out.set(row.productId, (out.get(row.productId) ?? d(0)).plus(row._sum.qty ?? 0));
       const avail = new Map(free.map((f) => [f.productId, d(f.available)]));
       for (const pid of ids) {
         const p = prod.get(pid)!;
         const went = out.get(pid) ?? d(0);
         if ((sold.get(pid) ?? d(0)).plus(after.get(pid) ?? 0).lessThan(went)) {
-          throw DomainError.badRequest(`${fmtQty(went)} ${p.unit} of ${p.name} already went out on this bill; the replacement cannot be less.`);
+          throw DomainError.badRequest(`${fmtQty(went)} ${p.unit} of ${p.name} already shipped, closed or allocated on this bill; the replacement cannot be less.`);
         }
         const more = (after.get(pid) ?? d(0)).minus(before.get(pid) ?? 0);
         const room = avail.get(pid) ?? d(0);
@@ -355,7 +369,7 @@ export class InvoicesService {
   private brief(tx: Tx, id: string) {
     return tx.invoice.findUniqueOrThrow({
       where: { id },
-      select: { id: true, no: true, status: true, date: true, dealerId: true, total: true, submittedById: true, submittedAt: true, decidedById: true, decidedAt: true, decisionNote: true },
+      select: { id: true, no: true, status: true, date: true, dealerId: true, total: true, warehouseId: true, warehouseSentOn: true, submittedById: true, submittedAt: true, decidedById: true, decidedAt: true, decisionNote: true },
     });
   }
 
@@ -397,12 +411,12 @@ export class InvoicesService {
         }
       }
     }
-    const no = `${(await tx.company.findUnique({ where: { id: 1 }, select: { invoicePrefix: true } }))?.invoicePrefix ?? ''}${await nextNo(tx, 'inv')}`;
+    const no = inv.requestedNo ?? await automaticInvoiceNo(tx);
     // freeze wording and cost from the items, so later item edits never change this bill or its profit
     await tx.$executeRaw`
       UPDATE "InvoiceLine" l SET name = p.name, unit = p.unit, cost = p.cost
       FROM "Product" p WHERE l."invoiceId" = ${id}::uuid AND p.id = l."productId"`;
-    await tx.invoice.update({ where: { id }, data: { status: 'final', no, finalizedAt: new Date(), stockOnDelivery: true } });
+    await tx.invoice.update({ where: { id }, data: { status: 'final', no, requestedNo: null, finalizedAt: new Date(), stockOnDelivery: true, requiresWarehouse: !o.deliverNow && !inv.sample } });
 
     if (inv.officeCosts.length) {
       const posted = inv.officeCosts.map((c) => ({ cost: c.id, expense: randomUUID(), row: c }));
@@ -470,10 +484,11 @@ export class InvoicesService {
       where: { id },
       select: {
         no: true, dealerId: true, total: true, received: true, stockOnDelivery: true, quoteId: true, date: true,
-        _count: { select: { deliveries: true, returns: true, collections: true, parcels: true, trips: true } },
+        _count: { select: { subInvoices: true, deliveries: true, returns: true, collections: true, parcels: true, trips: true } },
       },
     });
     const c = inv._count;
+    if (c.subInvoices) throw DomainError.conflict('This bill has sub-invoice history and cannot be deleted.');
     const hangs = [c.deliveries && 'deliveries', c.returns && 'returns', c.collections && 'payments against it', c.parcels && 'a courier parcel', c.trips && 'a trip'].filter(Boolean);
     if (hangs.length) throw DomainError.conflict(`Bill ${inv.no} has ${hangs.join(', ')}. Remove those first.`);
     if (!inv.stockOnDelivery) throw DomainError.conflict(`Bill ${inv.no} is an old bill whose stock left when it was billed. It cannot be removed.`);

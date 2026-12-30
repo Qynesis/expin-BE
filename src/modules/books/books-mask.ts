@@ -22,6 +22,8 @@
  * write routes that take a uuid.
  */
 import { hasLevel, isAdminUser, seesCost } from '../../common/access.js';
+import { booksSite, hasSalesView, tracksHandoffsOnly } from '../sales/domain/warehouse-scope.js';
+import { siteStock } from '../../shared/domain/calc/warehouse.js';
 import type { Db } from '../../shared/domain/types.js';
 import type { AuthUser } from '../auth/types/auth-context.js';
 import type { PageId } from '../roles/domain/permissions.js';
@@ -65,9 +67,6 @@ const COLLECTION_PAGES: Partial<Record<Collection, PageId[]>> = {
   productions: ['products', 'raw-materials', 'warehouse'],
 };
 
-/** Screens that show the company's bills and collections in full (everything but My work). */
-const SALES_PAGES: PageId[] = ['sell', 'dealers', 'deliveries', 'cashbook', 'reports', 'sales-analytics', 'insights', 'dashboard', 'courier', 'accounts'];
-
 const zero = <T extends object>(x: T, keys: (keyof T)[]): T => {
   const out = { ...x };
   for (const k of keys) if (typeof out[k] === 'number') (out[k] as unknown as number) = 0;
@@ -100,7 +99,7 @@ export function maskForRole(db: Db, who: AuthUser): Db {
     out.payroll = me ? db.payroll.map((p) => ({ ...p, lines: p.lines.filter((l) => l.employeeId === me) })).filter((p) => p.lines.length > 0) : [];
     out.advances = me ? db.advances.filter((a) => a.employeeId === me) : [];
   }
-  if (!can(SALES_PAGES)) {
+  if (!hasSalesView(who)) {
     if (me && can(['my-work'])) {
       const mine = new Set(db.dealers.filter((d) => d.salesId === me).map((d) => d.id));
       out.invoices = db.invoices.filter((i) => i.soldBy === me || mine.has(i.dealerId));
@@ -111,6 +110,27 @@ export function maskForRole(db: Db, who: AuthUser): Db {
     } else {
       out.invoices = [];
       out.collections = [];
+    }
+  }
+
+  if (tracksHandoffsOnly(who)) {
+    const site = booksSite(db, who);
+    const legacy = !site && can(['deliveries']);
+    out.invoices = db.invoices.filter(i => i.status === 'final' && !i.sample &&
+      (site ? i.warehouseId === site : !!i.warehouseId || (legacy && i.warehouseId === undefined)));
+    const bills = new Set(out.invoices.map(i => i.id));
+    const dealers = new Set(out.invoices.map(i => i.dealerId));
+    out.dealers = db.dealers.filter(d => dealers.has(d.id));
+    out.deliveries = (db.deliveries ?? []).filter(d => bills.has(d.invoiceId));
+    out.returns = (db.returns ?? []).filter(r => bills.has(r.invoiceId));
+    out.trips = (out.trips ?? []).filter(t => !t.invoiceId || bills.has(t.invoiceId));
+    out.collections = out.collections.filter(c => !!c.invoiceId && bills.has(c.invoiceId));
+    if (site) {
+      // Compute stock before hiding other sites. Otherwise the only visible site
+      // would inherit the company's aggregate stock in the client calculator.
+      const stock = siteStock(db);
+      out.warehouses = (db.warehouses ?? []).filter(w => w.id === site);
+      out.products = db.products.map(p => ({ ...p, stock: stock.qty.get(p.id)?.[site] ?? 0 }));
     }
   }
 
@@ -135,5 +155,7 @@ export function maskForRole(db: Db, who: AuthUser): Db {
       out.imports = out.imports.map((s) => ({ ...zero(s, ['usd']), costs: s.costs.map((c) => zero(c, ['amount'])) }));
     }
   }
+  const visibleBills = new Set(out.invoices.map(i => i.id));
+  out.subInvoices = (db.subInvoices ?? []).filter(s => visibleBills.has(s.invoiceId));
   return out as Db;
 }

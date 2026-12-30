@@ -1,3 +1,5 @@
+import { loadEnv } from '../../../core/config/env.js';
+import { ALLOWED_TYPES } from '../domain/file-types.js';
 import { Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { DomainError } from '../../../common/errors/domain.error.js';
@@ -14,6 +16,19 @@ export interface AttachmentRef {
   name: string;
   type: string;
   size: number;
+}
+
+export async function collectionReceipts(tx: Tx, who: AuthUser, ids: string[]) {
+  if (!ids.length) return [];
+  const files = await tx.storedFile.findMany({
+    where: { id: { in: ids }, uploadedBy: who.userId },
+    select: { id: true, name: true, type: true, size: true },
+  });
+  if (files.length !== ids.length) throw DomainError.badRequest('Choose distinct receipts uploaded by you.');
+  const max = loadEnv().FILE_MAX_BYTES;
+  if (files.some(f => !ALLOWED_TYPES.some(type => type === f.type) || f.size <= 0 || f.size > max))
+    throw DomainError.badRequest('Invalid receipt type or size.');
+  return ids.map(id => files.find(f => f.id === id)!);
 }
 
 export const MAX_ATTACHMENTS = 10;
@@ -104,7 +119,8 @@ export class AttachmentsService {
     return this.change(who, dto, async (list, tx) => {
       if (list.some((a) => a.id === dto.file)) return list;
       if (list.length >= MAX_ATTACHMENTS) throw DomainError.badRequest(`At most ${MAX_ATTACHMENTS} files per payment.`);
-      return [...list, ...(await this.refsFor(tx, [dto.file]))];
+      const refs = dto.target === 'collection' ? await collectionReceipts(tx, who, [dto.file]) : await this.refsFor(tx, [dto.file]);
+      return [...list, ...refs];
     }, 'file.attached');
   }
 

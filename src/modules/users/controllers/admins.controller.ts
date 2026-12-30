@@ -11,7 +11,7 @@ import { UsersService } from '../services/users.service.js';
  *
  * GET  /api/v1/admins    every admin: status, hold reason, last sign-in, who created them
  * POST /api/v1/admins    { name, email?, phone?, password }  a new admin
- * PUT  /api/v1/admins/:id/grants  { grants: ['records.edit', 'records.delete'] }  rights over saved records
+ * PUT  /api/v1/admins/:id/grants  { grants: ['records.edit', 'records.delete', 'subInvoices.approve'] }  rights over saved records
  *
  * To change, hold, release, reset or remove an admin, the Superadmin uses the /api/v1/users/:id routes.
  */

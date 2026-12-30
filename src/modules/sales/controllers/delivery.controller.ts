@@ -5,6 +5,7 @@ import { uuid } from '../../../common/validation.js';
 import { Ctx } from '../../auth/decorators/auth.decorators.js';
 import type { AuthUser } from '../../auth/types/auth-context.js';
 import {
+  HandoffSchema, type HandoffDto, PlanSchema, ReviewSchema, SubNumber, type PlanDto, type ReviewDto,
   CloseRemainderSchema, DeliveryListQuery, DeliverySchema, ReturnListQuery, ReturnSchema,
   type CloseRemainderDto, type DeliveryDto, type DeliveryListQueryDto, type ReturnDto, type ReturnListQueryDto,
 } from '../dto/sales.dto.js';
@@ -18,7 +19,11 @@ const PendingQuery = z.object({ ...pageFields, dealerId: uuid.optional() });
  * GET    /api/v1/deliveries/pending              the queue: bills with goods still to go, oldest first
  * GET    /api/v1/deliveries/loading-list         per item: still to go, stock, bills, short
  * GET    /api/v1/deliveries                      ?invoiceId&dealerId&tripId&cancelled&from&to&q
- * POST   /api/v1/deliveries                      { invoiceId, date, lines: [{ productId, qty }], via, tripId?, parcelId?, receivedBy, note }
+ * POST   /api/v1/invoices/:id/send-to-warehouse            { siteId, date }
+ * POST   /api/v1/invoices/:id/sub-invoices                 { date, lines: [{ productId, qty }] }
+ * POST   /api/v1/invoices/:id/sub-invoices/:number/review  { decision, reason? } Declines require a reason of 3–500 characters.
+ * DELETE /api/v1/invoices/:id/sub-invoices/:number         cancel before dispatch
+ * POST   /api/v1/deliveries                      { invoiceId, subInvoiceId?, siteId?, date, lines: [{ productId, qty }], via, tripId?, parcelId?, receivedBy, note }
  * DELETE /api/v1/deliveries/:id                  undo (goods back to stock; refused under a return)
  * POST   /api/v1/invoices/:id/close-remainder    { date, credit, note }  CL-n, no stock move
  * GET    /api/v1/returns                         ?dealerId&invoiceId&from&to&q  (+ reasons summary)
@@ -41,6 +46,27 @@ export class DeliveryController {
   @Get('deliveries')
   list(@Ctx() who: AuthUser, @Query({ schema: DeliveryListQuery }) q: DeliveryListQueryDto) {
     return this.svc.list(who, q);
+  }
+
+  @Post('invoices/:id/send-to-warehouse')
+  handoff(@Ctx() who: AuthUser, @Param('id', { schema: uuid }) id: string, @Body({ schema: HandoffSchema }) dto: HandoffDto) {
+    return this.svc.handoff(who, id, dto);
+  }
+
+  @Post('invoices/:id/sub-invoices')
+  plan(@Ctx() who: AuthUser, @Param('id', { schema: uuid }) id: string, @Body({ schema: PlanSchema }) dto: PlanDto) {
+    return this.svc.plan(who, id, dto);
+  }
+
+  @Post('invoices/:id/sub-invoices/:number/review')
+  review(@Ctx() who: AuthUser, @Param('id', { schema: uuid }) id: string,
+    @Param('number', { schema: SubNumber }) number: string, @Body({ schema: ReviewSchema }) dto: ReviewDto) {
+    return this.svc.changePlan(who, id, number, dto);
+  }
+
+  @Delete('invoices/:id/sub-invoices/:number')
+  cancel(@Ctx() who: AuthUser, @Param('id', { schema: uuid }) id: string, @Param('number', { schema: SubNumber }) number: string) {
+    return this.svc.changePlan(who, id, number);
   }
 
   @Post('deliveries')

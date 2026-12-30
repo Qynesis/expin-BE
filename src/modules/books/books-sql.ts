@@ -47,6 +47,8 @@ export const BOOK_TABLES: Record<string, string> = {
   InvoiceLine: '*',
   InvoiceTax: '*',
   InvoiceOfficeCost: '*',
+  SubInvoice: '*',
+  SubInvoiceLine: '*',
   Delivery: '*',
   DeliveryLine: '*',
   SalesReturn: '*',

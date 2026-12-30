@@ -13,7 +13,7 @@ export type Level = 'view' | 'edit';
  * adjustments, final bills …): correcting or removing them. The Superadmin always has both; an admin
  * only when the Superadmin gave the grant (PUT /admins/:id/grants); nobody else ever.
  */
-export const GRANTS = ['records.edit', 'records.delete'] as const;
+export const GRANTS = ['records.edit', 'records.delete', 'subInvoices.approve'] as const;
 export type Grant = (typeof GRANTS)[number];
 
 const isSuper = (who: AuthUser): boolean => who.roleKey === 'superadmin';
