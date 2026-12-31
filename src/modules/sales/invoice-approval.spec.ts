@@ -1,3 +1,4 @@
+import { InvoicesService } from './services/invoices.service.js';
 import { describe, expect, it } from 'vitest';
 import { todayISO } from '../../common/dates.js';
 import type { Db } from '../../shared/domain/types.js';
@@ -47,5 +48,27 @@ describe('bill bodies', () => {
     expect(InvoiceSchema.parse({ ...base, submit: true }).submit).toBe(true);
     expect(DeclineSchema.safeParse({ reason: 'no' }).success).toBe(false);
     expect(InvoiceListQuery.parse({ status: 'pending', mine: 'true' })).toMatchObject({ status: 'pending', mine: true });
+  });
+});
+
+describe('invoice permissions', () => {
+  const reached = new Error('transaction reached');
+  const prisma = { tx: () => { throw reached; } };
+  const service = new InvoicesService(prisma as never, {} as never, {} as never, {} as never);
+  const bill = InvoiceSchema.parse({ dealerId: U(1), date: today, lines: [{ productId: U(3), qty: 1, price: 10 }] });
+
+  it.each([
+    ['superadmin', [], true, true],
+    ['admin', ['records.edit'], true, true],
+    ['admin', [], false, true],
+    ['sales', ['records.edit'], false, false],
+  ] as const)('%s with grants %j', async (role, grants, edit, approve) => {
+    const actor: AuthUser = { ...who(role), grants, perms: { sell: 'edit', deliveries: 'edit' } };
+    const editResult = edit ? reached : /Superadmin/;
+    expect(() => service.save(actor, bill, U(2))).toThrow(editResult);
+    await expect(service.saveReplacements(actor, U(2), { date: today, lines: [] })).rejects.toThrow(editResult);
+    expect(() => service.approve(actor, U(2), { date: today, note: '' })).toThrow(approve ? reached : /Only an admin/);
+    expect(() => service.save(actor, { ...bill, final: true })).toThrow(approve ? reached : /Only an admin/);
+    expect(() => service.save(actor, bill)).toThrow(reached);
   });
 });

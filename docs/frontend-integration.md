@@ -244,7 +244,7 @@ the saved record itself** is a separate right with two parts:
 
 | Right | Lets you | Who has it |
 |---|---|---|
-| `records.edit` | change a saved payment, expense, advance, transfer, tax payment, factory bill or payroll run | the Superadmin always; an admin only when the Superadmin gave it |
+| `records.edit` | edit a non-final invoice or its approved replacement list, change a saved payment, expense, advance, transfer, tax payment, factory bill or payroll run | the Superadmin always; an admin only when the Superadmin gave it |
 | `records.delete` | remove those, plus dealer returns, stock adjustments, workshop runs and final bills | the Superadmin always; an admin only when the Superadmin gave it |
 
 Nobody else can hold them, whatever their screens. The rights belong to the Admin role: when an
@@ -284,7 +284,7 @@ warehouse staff, workers, admins, and the Superadmin too when they are on the st
 with no employee sees "Your login is not linked to an employee". Access is automatic
 (`my-work: view`); roles never set it.
 
-Linking: the Superadmin or an admin links a staff login with POST `/users` / PATCH `/users/:id`
+Linking: the Superadmin links a staff login with POST `/users` / PATCH `/users/:id`
 `{ employeeId }` (only the Superadmin for admins' logins); the Superadmin links **their own** login
 with PATCH `/me { employeeId }`. Superadmins and admins see the full books anyway; My work only adds
 their own page.
@@ -511,6 +511,31 @@ All paths are under `/api/v1`. **Who**: *public* = no sign-in; *signed in* = any
 | `useVerifyResetCodeMutation` | POST `/password/verify-code` | public | `{ login, code }` → `{ ok }` |
 | `useResetPasswordMutation` | POST `/password/reset` | public | `{ login, code, password }` → `{ ok, message }` |
 
+### Creating a role and assigning a login
+
+Show both creation actions when the signed-in user's `isSuperadmin` is true. Superadmins also have
+`isAdmin: true`. Use the same Bearer session for both requests under `/api/v1`.
+
+1. Build the editor from GET `/roles/pages`. Send only returned IDs as permission keys. Exclude
+   `settings` and `my-work`, even when their level is `none`.
+2. POST `/roles` with the following JSON body. Expect HTTP 201 and save the returned `id`.
+
+```json
+{"name":"Sales rep","perms":{"sell":"edit","products":"view"},"see":{"cost":false}}
+```
+
+3. Refresh the role options. POST `/users` with the following body, replacing the example UUID
+   with that `id` and supplying a unique password. Use the UUID directly in `roleId`.
+   Send the fields at the JSON root. The role key, label and nested role object are invalid substitutes.
+
+```json
+{"name":"Rina","email":"rina@example.com","password":"<generated password>","roleId":"00000000-0000-4000-8000-000000000123"}
+```
+
+4. On HTTP 201 refresh users and role counts. On failure show the response's `error` and keep
+   the form open. Check fields for 400, session for 401, Superadmin access for 403 and duplicate
+   login details or employee links for 409. If only the second request failed, reuse the created role.
+
 ### Users and admins – `endpoints/users.api.ts`
 
 | Hook | Method & path | Who | Body / params → response |
@@ -526,7 +551,7 @@ All paths are under `/api/v1`. **Who**: *public* = no sign-in; *signed in* = any
 | `useDeleteUserMutation` | DELETE `/users/:id` | **Superadmin** | `id` → `{ ok }` |
 | `useGetAdminsQuery` | GET `/admins` | superadmin | `?page&size&q&status` → `Page<User>` (the admin registry) |
 | `useCreateAdminMutation` | POST `/admins` | superadmin | `{ name, email?, phone?, password }` → `User` |
-| `useAdminsGrantsMutation` | PUT `/admins/:id/grants` | **Superadmin** | `{ id, body: { grants: ('records.edit' \| 'records.delete')[] } }` → `User` (with `grants`). Only an admin's account: 400 for anyone else. Replaces the list; `[]` = none |
+| `useAdminsGrantsMutation` | PUT `/admins/:id/grants` | **Superadmin** | `{ id, body: { grants: ('records.edit' \| 'records.delete' \| 'subInvoices.approve')[] } }` → `User` (with `grants`). Only an admin's account: 400 for anyone else. Replaces the list; `[]` = none |
 
 Every `User` in these answers has `grants: string[]` (empty unless the Superadmin gave an admin rights).
 
@@ -853,12 +878,16 @@ reservations and insights. Stock still moves only when the warehouse delivers (`
 | Method & path | Who | Body → answer |
 |---|---|---|
 | POST `/invoices` | sell: edit | the bill body (below) → `{ id, no, status, total, net, tax, warnings[] }`. Neither `final` nor `submit` → `draft`. `submit: true` → `pending`. `final: true` → final at once, **admins only**. Anyone else gets 403 "Only an admin can make a bill final. Send it for approval." |
-| PUT `/invoices/:id` | sell: edit; the person who sent it, or an admin | the same body, while `draft`, `pending` or `declined`. A final bill → 409 "This bill is already approved. Correct it under Correct records, or record a return." Saving a pending bill without `submit` takes it back to `draft`; with `submit` a declined bill is sent again |
+| PUT `/invoices/:id/replacements` | `records.edit` | Replace the full replacement list on a final invoice with `{ date, lines }` |
+| PUT `/invoices/:id` | `records.edit` | the same body, while `draft`, `pending` or `declined`. A final bill → 409 "This bill is already approved. Correct it under Correct records, or record a return." Saving a pending bill without `submit` takes it back to `draft`; with `submit` a declined bill is sent again |
 | POST `/invoices/:id/approve` | **admin** | `{ date, note? }` → the bill (`status: 'final'`, `no`) + `warnings[]`. Only from `pending` (409 "Only a bill waiting for approval can be approved.") |
 | POST `/invoices/:id/decline` | **admin** | `{ reason }` (3–500 characters; 400 "Write why the bill is declined (at least 3 characters).") → the bill, `status: 'declined'`. Only from `pending` |
 | DELETE `/invoices/:id` | sell: edit; the person who sent it, or an admin | `draft`, `pending`, `declined`: no reason → `{ ok }`. `final`: corrections rule (above) |
 | GET `/invoices?status=pending` | sell: view | the approval queue (admins act on it) |
 | GET `/invoices?status=declined&mine=true` | sell: view | the caller's own sent-back bills |
+
+Use `records.edit` from the signed-in user for both PUT actions, including resubmission.
+Approval and decline use `isAdmin` (includes Superadmin) independently of that grant.
 
 Bill body additions:
 

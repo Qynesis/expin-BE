@@ -19,8 +19,8 @@ const idOrNo = z.string().trim().min(1).max(60);
  * GET    /api/v1/invoices/:idOrNo        lines, taxes, warehouseId, warehouseSentOn, subInvoices, deliveries, returns, collections, toGo, deliveryStatus, due
  * POST   /api/v1/invoices                { invoiceNo?, dealerId, date, lines, taxes, discount, received, method, final (admins), submit, officeCosts, officeNote, deliverNow?, quoteId? }
  *                                         lines[]: { productId, qty, price, discount?, free?: replacement|gift, returnId? }  officeCosts[]: { kind, head?, label, amount, method }
- * PUT    /api/v1/invoices/:id            while draft, pending or declined (409 once final)
- * PUT    /api/v1/invoices/:id/replacements  sell or deliveries edit: { date, lines: [{ productId, qty, returnId?, date? }] } – the whole list (docs 14 §4a)
+ * PUT    /api/v1/invoices/:id            records.edit while draft, pending or declined (409 once final)
+ * PUT    /api/v1/invoices/:id/replacements  records.edit: { date, lines: [{ productId, qty, returnId?, date? }] } – the whole list (docs 14 §4a)
  * POST   /api/v1/invoices/:id/approve    admins: { date, note? } pending → final (docs 11)
  * POST   /api/v1/invoices/:id/decline    admins: { reason } pending → declined
  * DELETE /api/v1/invoices/:id            draft/pending/declined; a final bill only with records.delete + ?reason=

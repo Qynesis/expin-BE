@@ -14,7 +14,7 @@ import { automaticInvoiceNo, ensureNumberAvailable } from '../domain/invoice-num
 import { randomUUID } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { Prisma, type InvoiceLine, type TaxKind } from '@prisma/client';
-import { hasLevel, isAdminUser, mayCorrect, requireLevel, seesCost, seesProfit } from '../../../common/access.js';
+import { hasLevel, isAdminUser, mayCorrect, requireCorrection, requireLevel, seesCost, seesProfit } from '../../../common/access.js';
 import { fromDbDate, toDbDate } from '../../../common/dates.js';
 import { DomainError } from '../../../common/errors/domain.error.js';
 import { dayRange, docNo, pastDay } from '../../../common/ledger.js';
@@ -168,10 +168,11 @@ export class InvoicesService {
    *   neither final nor submit  → draft
    *   submit                    → pending: waits for an admin (approve / decline)
    *   final                     → final at once – admins only; anyone else gets 403
-   * Changing is allowed while draft, pending or declined – by the person who sent it, or an admin.
+   * Only the Superadmin or an admin granted records.edit may change a non-final bill.
    */
   save(who: AuthUser, dto: InvoiceDto, id?: string) {
     requireLevel(who, 'sell', 'edit');
+    if (id) requireCorrection(who, 'records.edit');
     if (dto.final && !isAdminUser(who)) throw DomainError.forbidden('Only an admin can make a bill final. Send it for approval.');
     const date = pastDay(dto.date, 'The bill date');
     if (dto.deliverNow && !dto.final) throw DomainError.badRequest('Only a final bill can be handed over now.');
@@ -180,10 +181,9 @@ export class InvoicesService {
       let wasPending = false;
       if (id) {
         await tx.$queryRaw`SELECT id FROM "Invoice" WHERE id = ${id}::uuid FOR UPDATE`;
-        const cur = await tx.invoice.findUnique({ where: { id }, select: { status: true, no: true, submittedById: true } });
+        const cur = await tx.invoice.findUnique({ where: { id }, select: { status: true } });
         if (!cur) throw DomainError.notFound('That bill');
         if (cur.status === 'final') throw DomainError.conflict('This bill is already approved. Correct it under Correct records, or record a return.');
-        this.assertMakerOrAdmin(who, cur.submittedById);
         wasPending = cur.status === 'pending';
       }
       const dealer = await tx.dealer.findUnique({ where: { id: dto.dealerId }, select: { id: true, name: true, terms: true, sample: true } });
@@ -250,7 +250,7 @@ export class InvoicesService {
     });
   }
 
-  /** An admin sends a waiting bill back with a reason; its maker can change it and send it again, or delete it. */
+  /** An admin sends a waiting bill back with a reason. */
   decline(who: AuthUser, id: string, dto: DeclineDto) {
     requireLevel(who, 'sell', 'view');
     if (!isAdminUser(who)) throw DomainError.forbidden('Only an admin can decline bills.');
@@ -275,7 +275,7 @@ export class InvoicesService {
    * New goods wait in Delivery (and show in the deliveries alerts) like any line.
    */
   async saveReplacements(who: AuthUser, id: string, dto: ReplacementsDto) {
-    requireLevel(who, ['sell', 'deliveries'], 'edit');
+    requireCorrection(who, 'records.edit');
     const date = pastDay(dto.date, 'The replacement date');
     const wanted = dto.lines.filter((l) => l.qty > 0).map((l) => ({ ...l, qty: round3(l.qty), day: l.date ? pastDay(l.date, 'The replacement date') : date }));
     await this.prisma.tx(async (tx) => {
@@ -373,10 +373,10 @@ export class InvoicesService {
     });
   }
 
-  /** Changing or deleting a bill that is not final: the person who sent it, or an admin. A draft nobody sent: anyone with Sell edit. */
+  /** Deleting a bill that is not final: the person who sent it, or an admin. A draft nobody sent: anyone with Sell edit. */
   private assertMakerOrAdmin(who: AuthUser, submittedById: string | null) {
     if (submittedById && submittedById !== who.userId && !isAdminUser(who)) {
-      throw DomainError.forbidden('Only the person who sent this bill, or an admin, can change it.');
+      throw DomainError.forbidden('Only the person who sent this bill, or an admin, can delete it.');
     }
   }
 

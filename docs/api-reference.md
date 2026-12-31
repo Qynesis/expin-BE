@@ -164,6 +164,8 @@ Query (`UserListQuery`):
 
 #### POST `/admins`
 
+Superadmin only. Supply email or phone or both. The server assigns the Admin role.
+
 Body (`CreateAdminBody`):
 
 | Field | Type | Required | Notes |
@@ -194,6 +196,8 @@ Query (`UserListQuery`):
 | `roleId` | id |  |  |
 
 #### POST `/users`
+
+Superadmin only. Supply email or phone or both. Use the role UUID from GET or POST `/roles` as `roleId`. HTTP 201 returns the created user.
 
 Body (`CreateUserBody`):
 
@@ -247,6 +251,8 @@ Body (`SetPasswordBody`):
 | GET | `/roles/pages` | admin | `useGetRolePagesQuery` | ✓ | the screens a role can be given |
 
 #### POST `/roles`
+
+Superadmin only. Use permission keys from GET `/roles/pages` with values `none`, `view` or `edit`. HTTP 201 returns `{ id, key, name }`.
 
 Body (`RoleBody`):
 
@@ -1453,11 +1459,11 @@ Body (`TradeBody`):
 | GET | `/invoices` | sell or dealers or deliveries or cashbook: view | `useGetInvoicesQuery` | ✓ | ?status(draft\|pending\|declined\|final)&mine&dealerId&soldById&pending&sample&from&to&q&page&size  (+ totalAmount) |
 | POST | `/invoices` | sell: edit | `useInvoicesCreateMutation` | ✓ | { invoiceNo?, dealerId, date, lines, taxes, discount, received, method, final (admins), submit, officeCosts, officeNote, deliverNow?, quoteId? } |
 | DELETE | `/invoices/:id` | sell: edit | `useInvoicesRemoveMutation` | ✓ | draft/pending/declined; a final bill only with records.delete + ?reason= |
-| PUT | `/invoices/:id` | sell: edit | `useInvoicesUpdateMutation` |  | while draft, pending or declined (409 once final) |
+| PUT | `/invoices/:id` | records.edit | `useInvoicesUpdateMutation` |  | while draft, pending or declined (409 once final) |
 | POST | `/invoices/:id/approve` | admin (Superadmin or Admin) – pending bills only | `useInvoicesApproveMutation` | ✓ | admins: { date, note? } pending → final (docs 11) |
 | POST | `/invoices/:id/close-remainder` | deliveries or warehouse: edit | `useInvoicesCloseMutation` | ✓ | { date, credit, note }  CL-n, no stock move |
 | POST | `/invoices/:id/decline` | admin (Superadmin or Admin) – pending bills only | `useInvoicesDeclineMutation` | ✓ | admins: { reason } pending → declined |
-| PUT | `/invoices/:id/replacements` | sell or deliveries: edit | `useInvoicesReplacementsMutation` | ✓ | sell or deliveries edit: { date, lines: [{ productId, qty, returnId?, date? }] } – the whole list (docs 14 §4a) |
+| PUT | `/invoices/:id/replacements` | records.edit | `useInvoicesReplacementsMutation` | ✓ | { date, lines: [{ productId, qty, returnId?, date? }] } – the whole list (docs 14 §4a) |
 | POST | `/invoices/:id/send-to-warehouse` | admin | `useInvoicesHandoffMutation` | ✓ | { siteId, date } |
 | POST | `/invoices/:id/sub-invoices` | sell or deliveries or warehouse: edit | `useInvoicesPlanMutation` | ✓ | { date, lines: [{ productId, qty }] } |
 | DELETE | `/invoices/:id/sub-invoices/:number` | sell or deliveries or warehouse: edit | `useInvoicesCancelMutation` | ✓ | cancel before dispatch |

@@ -186,6 +186,8 @@ Extra reads: GET `/admins`
 
 #### POST `/admins`
 
+Superadmin only. Supply email or phone or both. The server assigns the Admin role.
+
 Body (`CreateAdminBody`):
 
 | Field | Type | Required | Notes |
@@ -1960,7 +1962,7 @@ Screen `#/sell` · code `src/features/sales`
 |---|---|---|---|
 | Save Quote | PUT `/quotes/:id` | sell: edit | `act('saveQuote')` |
 | Save Quote | POST `/quotes` | sell: edit | `act('saveQuote')` |
-| Save Invoice | PUT `/invoices/:id` | sell: edit | `act('saveInvoice')` |
+| Save Invoice | PUT `/invoices/:id` | records.edit | `act('saveInvoice')` |
 | Save Invoice | POST `/invoices` | sell: edit | `act('saveInvoice')` |
 | Set Quote Status | POST `/quotes/:id/status` | sell: edit | `act('setQuoteStatus')` |
 | Remove Quote | DELETE `/quotes/:id` | sell: edit | `act('removeQuote')` |
@@ -2216,6 +2218,8 @@ Body (`UpdateRoleBody`):
 
 #### POST `/roles`
 
+Superadmin only. Use permission keys from GET `/roles/pages` with values `none`, `view` or `edit`. HTTP 201 returns `{ id, key, name }`.
+
 Body (`RoleBody`):
 
 | Field | Type | Required | Notes |
@@ -2227,6 +2231,8 @@ Body (`RoleBody`):
 | `see.profit` | boolean |  |  |
 
 #### POST `/users`
+
+Superadmin only. Supply email or phone or both. Use the role UUID from GET or POST `/roles` as `roleId`. HTTP 201 returns the created user.
 
 Body (`CreateUserBody`):
 
